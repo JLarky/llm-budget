@@ -12,10 +12,13 @@ resetsAt and pace ("ahead" | "on" | "under") per window.
 
 It mints a 2-minute read-only session with \`t3 auth session issue\`, reads
 the config over T3's WebSocket, and revokes the session. Provider APIs are
-never called directly.
+never called directly. A session is only minted for a loopback URL
+(localhost, 127.0.0.0/8, ::1); other hosts need LLM_BUDGET_T3_TOKEN.
 
 Options:
-  --url <base-url>   T3 server (default ${DEFAULT_T3_URL}, env LLM_BUDGET_T3_URL)
+  --url <base-url>   T3 server (default ${DEFAULT_T3_URL}, env LLM_BUDGET_T3_URL).
+                     Only the origin counts: a path prefix is ignored, and a
+                     URL with a username or password is rejected.
 
 Environment:
   LLM_BUDGET_T3_URL     Default for --url
@@ -23,8 +26,8 @@ Environment:
   LLM_BUDGET_T3_TOKEN   Existing bearer token to use instead (not revoked)
 
 Exit status 0 on success. On failure the JSON has an "error" object with a
-code: t3_unreachable, t3_cli_unavailable, t3_auth_failed, t3_rpc_failed, or
-t3_protocol_error.
+code: usage, t3_unreachable, t3_cli_unavailable, t3_auth_failed,
+t3_token_required, t3_rpc_failed, or t3_protocol_error.
 `;
 
 export interface T3UsageReport {
@@ -62,17 +65,46 @@ function errorReport(url: string, code: T3UsageErrorReport["error"]["code"], mes
   return { exitCode: 1, output: `${JSON.stringify(report, null, 2)}\n` };
 }
 
+type ParsedUrl = { ok: true; origin: string } | { ok: false; shown: string; message: string };
+
+/** Accept an http(s) URL without credentials; the report shows only its origin. */
+function parseBaseUrl(raw: string): ParsedUrl {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    // Not a URL, so there is no userinfo part to hide; drop anything before "@" anyway.
+    return { ok: false, shown: raw.replace(/^[^@]*@/, ""), message: "Invalid T3 URL." };
+  }
+  const hadCredentials = url.username !== "" || url.password !== "";
+  url.username = "";
+  url.password = "";
+  if (hadCredentials) {
+    return {
+      ok: false,
+      shown: url.origin,
+      message: "The T3 URL must not contain a username or password. Use LLM_BUDGET_T3_TOKEN for credentials.",
+    };
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    return { ok: false, shown: url.origin, message: "The T3 URL must start with http:// or https://." };
+  }
+  return { ok: true, origin: url.origin };
+}
+
 export async function t3Command(args: string[], env: NodeJS.ProcessEnv): Promise<T3CommandResult> {
   if (args.includes("-h") || args.includes("--help") || args[0] === "help") {
     return { exitCode: 0, output: T3_HELP };
   }
   const flagUrl = parseUrlFlag(args);
-  const url = (flagUrl ?? env.LLM_BUDGET_T3_URL ?? DEFAULT_T3_URL).replace(/\/+$/, "");
+  const parsedUrl = parseBaseUrl(flagUrl || env.LLM_BUDGET_T3_URL || DEFAULT_T3_URL);
+  const url = parsedUrl.ok ? parsedUrl.origin : parsedUrl.shown;
   const unknown = args.filter((arg, i) => arg !== "--url" && args[i - 1] !== "--url" && !arg.startsWith("--url="));
   if (flagUrl === "" || unknown.length > 0) {
     const detail = flagUrl === "" ? "--url needs a value" : `Unknown argument: ${unknown[0]}`;
     return errorReport(url, "usage", `${detail}. Run \`llm-budget t3 --help\`.`);
   }
+  if (!parsedUrl.ok) return errorReport(url, "usage", parsedUrl.message);
   try {
     const config = await fetchT3ServerConfig({
       url,
@@ -93,8 +125,8 @@ export async function t3Command(args: string[], env: NodeJS.ProcessEnv): Promise
     };
     return { exitCode: 0, output: `${JSON.stringify(report, null, 2)}\n` };
   } catch (error) {
+    // fetchT3ServerConfig only throws T3Error, with the token redacted.
     if (error instanceof T3Error) return errorReport(url, error.code, error.message);
-    const message = error instanceof Error ? error.message : String(error);
-    return errorReport(url, "t3_rpc_failed", message);
+    return errorReport(url, "t3_rpc_failed", "Unexpected failure while reading the T3 config.");
   }
 }

@@ -11,7 +11,8 @@ import { asJsonObject, parseJsonText, type JsonValue } from "../json-value.js";
  *    names the orchestration protocol version `/ws` expects.
  * 2. `t3 auth session issue --scope orchestration:read` mints a bearer token.
  *    It is T3's supported way to give a local headless client access; the
- *    token never leaves this process and is revoked when we are done.
+ *    token is only sent to a loopback host, never printed, and revoked when
+ *    we are done (also on SIGINT/SIGTERM).
  * 3. `GET /api/auth/session` with that token tells a bad token apart from a
  *    broken socket (a refused WebSocket upgrade only surfaces as close 1006).
  * 4. One Effect RPC request, `server.getConfig`, over `/ws`.
@@ -21,6 +22,7 @@ export type T3ErrorCode =
   | "t3_unreachable"
   | "t3_cli_unavailable"
   | "t3_auth_failed"
+  | "t3_token_required"
   | "t3_rpc_failed"
   | "t3_protocol_error";
 
@@ -47,9 +49,12 @@ const RPC_TIMEOUT_MS = 8_000;
 const TOKEN_TTL = "2m";
 const TOKEN_SCOPE = "orchestration:read";
 const TOKEN_LABEL = "llm-budget t3";
+const REVOKE_ON_SIGNAL_TIMEOUT_MS = 3_000;
+/** Printable ASCII without spaces: safe in an HTTP header, nothing to inject. */
+const HEADER_SAFE_TOKEN = /^[\x21-\x7e]+$/;
 
 export interface T3ClientOptions {
-  /** Base URL of the T3 server, e.g. http://localhost:3773. */
+  /** Base URL of the T3 server, e.g. http://localhost:3773. Only its origin is used. */
   url: string;
   /** The `t3` executable used to mint and revoke the session. */
   t3Bin: string;
@@ -68,8 +73,36 @@ const IssuedSessionSchema = v.object({
 
 const AuthSessionSchema = v.object({ authenticated: v.boolean() });
 
-function errorMessage(error: Error | string): string {
-  return error instanceof Error ? error.message : error;
+/** A system error code such as ECONNREFUSED: never carries request data. */
+const SystemErrorCauseSchema = v.object({ code: v.pipe(v.string(), v.regex(/^[A-Z0-9_]+$/)) });
+
+/** True for hosts that can only be this machine: localhost, 127.0.0.0/8, ::1. */
+export function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  if (host === "localhost" || host === "[::1]") return true;
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+}
+
+class HttpStatusError extends Error {
+  readonly status: number;
+  constructor(status: number) {
+    super(`HTTP ${status}`);
+    this.status = status;
+  }
+}
+
+/**
+ * A short reason for a failed request that carried the token. Raw fetch and
+ * WebSocket error text can quote request headers, so only fixed strings and
+ * system error codes (ECONNREFUSED, ...) are used.
+ */
+function authenticatedFailureReason(error: Error): string {
+  if (error instanceof HttpStatusError) return error.message;
+  if (error.name === "TimeoutError") return "timed out";
+  const systemError = v.safeParse(SystemErrorCauseSchema, error.cause);
+  if (systemError.success) return systemError.output.code;
+  if (error.cause instanceof Error && /redirect/i.test(error.cause.message)) return "redirect refused";
+  return "request failed";
 }
 
 function causeText(error: Error): string {
@@ -77,16 +110,21 @@ function causeText(error: Error): string {
   return `${error.message}${cause}`;
 }
 
-async function getJson(url: URL, headers: HeadersInit): Promise<JsonValue> {
-  const response = await fetch(url, { headers, signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+async function getJson(url: URL, token: string | null): Promise<JsonValue> {
+  const response = await fetch(url, {
+    headers: token === null ? {} : { authorization: `Bearer ${token}` },
+    // Never let a redirect carry the bearer token to another URL.
+    redirect: token === null ? "follow" : "error",
+    signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+  });
+  if (!response.ok) throw new HttpStatusError(response.status);
   return parseJsonText(await response.text());
 }
 
 async function probeProtocolVersion(baseUrl: URL): Promise<number> {
   let body: JsonValue;
   try {
-    body = await getJson(new URL("/.well-known/t3/environment", baseUrl), {});
+    body = await getJson(new URL("/.well-known/t3/environment", baseUrl), null);
   } catch (error) {
     const detail = error instanceof Error ? causeText(error) : String(error);
     throw new T3Error(
@@ -104,12 +142,12 @@ async function probeProtocolVersion(baseUrl: URL): Promise<number> {
   return parsed.output.orchestrationProtocolVersion;
 }
 
-function runT3(t3Bin: string, args: string[]): Promise<string> {
+function runT3(t3Bin: string, args: string[], timeoutMs = CLI_TIMEOUT_MS): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(
       t3Bin,
       args,
-      { encoding: "utf8", timeout: CLI_TIMEOUT_MS, maxBuffer: 1024 * 1024 },
+      { encoding: "utf8", timeout: timeoutMs, maxBuffer: 1024 * 1024 },
       (error, stdout) => {
         if (error) reject(error);
         else resolve(stdout);
@@ -155,15 +193,16 @@ async function issueSession(t3Bin: string): Promise<IssuedSession> {
   } catch {
     parsed = null;
   }
-  if (!parsed?.success) {
+  if (!parsed?.success || !HEADER_SAFE_TOKEN.test(parsed.output.token)) {
+    if (parsed?.success) await revokeSession(t3Bin, parsed.output.sessionId);
     throw new T3Error("t3_auth_failed", `\`${t3Bin} auth session issue --json\` returned unexpected output.`);
   }
   return parsed.output;
 }
 
-async function revokeSession(t3Bin: string, sessionId: string): Promise<void> {
+async function revokeSession(t3Bin: string, sessionId: string, timeoutMs = CLI_TIMEOUT_MS): Promise<void> {
   try {
-    await runT3(t3Bin, ["auth", "session", "revoke", sessionId]);
+    await runT3(t3Bin, ["auth", "session", "revoke", sessionId], timeoutMs);
   } catch {
     // Best effort: the session expires on its own after TOKEN_TTL.
   }
@@ -172,11 +211,11 @@ async function revokeSession(t3Bin: string, sessionId: string): Promise<void> {
 async function assertAuthenticated(baseUrl: URL, token: string): Promise<void> {
   let body: JsonValue;
   try {
-    body = await getJson(new URL("/api/auth/session", baseUrl), { authorization: `Bearer ${token}` });
+    body = await getJson(new URL("/api/auth/session", baseUrl), token);
   } catch (error) {
     throw new T3Error(
       "t3_unreachable",
-      `T3 Code stopped answering at ${baseUrl.origin}: ${errorMessage(error instanceof Error ? error : String(error))}`,
+      `T3 Code stopped answering at ${baseUrl.origin}/api/auth/session (${authenticatedFailureReason(error instanceof Error ? error : new Error(String(error)))}).`,
     );
   }
   const parsed = v.safeParse(AuthSessionSchema, body);
@@ -210,7 +249,16 @@ function rpcCall(url: URL, token: string, method: string): Promise<JsonValue> {
   return new Promise((resolve, reject) => {
     const requestId = "1";
     let settled = false;
-    const ws = new NodeWebSocket(url, { headers: { authorization: `Bearer ${token}` } });
+    let ws: UndiciWebSocket;
+    try {
+      ws = new NodeWebSocket(url, { headers: { authorization: `Bearer ${token}` } });
+    } catch {
+      // The error text may quote the authorization header.
+      reject(new T3Error("t3_rpc_failed", `Could not open the T3 WebSocket at ${url.origin}.`));
+      return;
+    }
+    // close() below waits, without a time limit, for the peer to answer the
+    // close frame, so the caller must exit the process once it is done.
     const finish = (error: T3Error | null, value: JsonValue | null): void => {
       if (settled) return;
       settled = true;
@@ -266,21 +314,56 @@ function rpcCall(url: URL, token: string, method: string): Promise<JsonValue> {
   });
 }
 
-/** Fetch T3's `server.getConfig` payload, which carries every provider's usage limits. */
+/** Keep the token out of any message, whatever produced it. */
+function redacted(error: Error, token: string): T3Error {
+  const code = error instanceof T3Error ? error.code : "t3_rpc_failed";
+  return new T3Error(code, error.message.split(token).join("[redacted]"));
+}
+
+/** Revoke the minted session if the user interrupts, then exit like the signal would. */
+function revokeOnSignal(t3Bin: string, sessionId: string): () => void {
+  const onSignal = (signal: NodeJS.Signals): void => {
+    void revokeSession(t3Bin, sessionId, REVOKE_ON_SIGNAL_TIMEOUT_MS).finally(() =>
+      process.exit(signal === "SIGINT" ? 130 : 143),
+    );
+  };
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
+  return () => {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+  };
+}
+
+/**
+ * Fetch T3's `server.getConfig` payload, which carries every provider's usage
+ * limits. Endpoints resolve from the URL's origin; a path prefix is ignored.
+ */
 export async function fetchT3ServerConfig(options: T3ClientOptions): Promise<JsonValue> {
-  let baseUrl: URL;
-  try {
-    baseUrl = new URL(options.url);
-  } catch {
-    throw new T3Error("t3_unreachable", `Invalid T3 URL: ${options.url}`);
+  const baseUrl = new URL(options.url);
+  if (options.token !== undefined && !HEADER_SAFE_TOKEN.test(options.token)) {
+    throw new T3Error(
+      "t3_auth_failed",
+      "LLM_BUDGET_T3_TOKEN is not a valid bearer token (expected printable ASCII without spaces or line breaks).",
+    );
+  }
+  if (options.token === undefined && !isLoopbackHost(baseUrl.hostname)) {
+    throw new T3Error(
+      "t3_token_required",
+      `${baseUrl.origin} is not a loopback address, so no session is minted with the local t3 CLI. Set LLM_BUDGET_T3_TOKEN to a token issued by that server.`,
+    );
   }
   const protocolVersion = await probeProtocolVersion(baseUrl);
-  const issued = options.token ? null : await issueSession(options.t3Bin);
+  const issued = options.token === undefined ? await issueSession(options.t3Bin) : null;
   const token = options.token ?? issued?.token ?? "";
+  const stopSignalRevoke = issued ? revokeOnSignal(options.t3Bin, issued.sessionId) : () => {};
   try {
     await assertAuthenticated(baseUrl, token);
     return await rpcCall(websocketUrl(baseUrl, protocolVersion), token, "server.getConfig");
+  } catch (error) {
+    throw redacted(error instanceof Error ? error : new Error(String(error)), token);
   } finally {
     if (issued) await revokeSession(options.t3Bin, issued.sessionId);
+    stopSignalRevoke();
   }
 }

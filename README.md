@@ -327,15 +327,20 @@ provider-specific commands, and their hooks register in their own files
 ## Usage limits for agents (T3 Code)
 
 To check usage limits, run `llm-budget t3`. It prints one JSON document on
-stdout with the limits the locally running T3 Code
-server already tracks: the same numbers as the Limits section of its Usage
-page (Codex and Claude session/weekly, Grok Build, Antigravity Gemini weekly,
-and so on). No browser needed.
+stdout with the per-provider limits T3 tracks on the locally running T3 Code
+server (Codex and Claude session/weekly, Grok Build, Antigravity Gemini weekly,
+and so on), for the providers T3's Usage page lists: enabled, installed and
+available. Limits from T3's extra usage sources (such as cliproxy) are not
+included. No browser needed.
 
 ```sh
 llm-budget t3                          # default http://localhost:3773
 llm-budget t3 --url http://127.0.0.1:3773
 ```
+
+Only the origin of `--url` is used: a path prefix is ignored (endpoints such as
+`/ws` resolve from the origin), and a URL with a username or password is
+rejected.
 
 ```jsonc
 {
@@ -364,19 +369,25 @@ llm-budget t3 --url http://127.0.0.1:3773
   elapses), `under` (more than 5 points under), else `on`. It is left out when
   T3 does not report both `resetsAt` and `windowDurationMins`.
 - A provider with `"status": "unavailable"` carries an `error`; after a failed
-  probe its `windows` are the last good reading.
+  probe its `windows` are the last good reading. An available provider with no
+  windows yet carries a `note`.
 - On failure the command exits 1 and prints
   `{"version":1,"source":"t3","url":...,"error":{"code":...,"message":...}}`.
-  Codes: `t3_unreachable` (server not running), `t3_auth_failed`,
-  `t3_cli_unavailable` (no `t3` CLI to mint a session), `t3_rpc_failed`,
-  `t3_protocol_error`.
+  Codes: `usage` (bad arguments or URL), `t3_unreachable` (server not
+  running), `t3_auth_failed`, `t3_cli_unavailable` (no `t3` CLI to mint a
+  session), `t3_token_required` (non-loopback URL without
+  `LLM_BUDGET_T3_TOKEN`), `t3_rpc_failed`, `t3_protocol_error`.
 
 How it works: it mints a 2-minute, read-only (`orchestration:read`) session
 with `t3 auth session issue`, calls T3's `server.getConfig` RPC over `/ws`,
-and revokes the session. It never calls provider APIs itself and never prints
-the token. `LLM_BUDGET_T3_URL` sets the default URL, `LLM_BUDGET_T3_BIN` the
-`t3` executable, and `LLM_BUDGET_T3_TOKEN` an existing bearer token to use
-instead of minting one (needed for a server on another machine).
+and revokes the session, also when interrupted with Ctrl-C or SIGTERM. It never
+calls provider APIs itself and never prints the token. A session is only minted
+when the URL's host is loopback (`localhost`, `127.0.0.0/8`, `::1`), so a token
+from the local `t3` CLI is never sent to another host, and authenticated
+requests refuse redirects. `LLM_BUDGET_T3_URL` sets the default URL,
+`LLM_BUDGET_T3_BIN` the `t3` executable, and `LLM_BUDGET_T3_TOKEN` an existing
+bearer token to use instead of minting one (required for a server on another
+host).
 
 ## Development
 
