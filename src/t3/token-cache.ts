@@ -100,7 +100,8 @@ export function keyringTokenCache(keyring: Keyring, origin: string): TokenCache 
       const failed = await keyring.write(account, label, JSON.stringify({ version: BLOB_VERSION, pending: nonce }));
       return failed === null ? { ok: true, nonce } : { ok: false, reason: failed };
     },
-    save: (entry) => keyring.write(account, label, JSON.stringify({ version: BLOB_VERSION, ...entry })),
+    // The token is redacted on its own too: a tool may quote only part of the blob.
+    save: (entry) => keyring.write(account, label, JSON.stringify({ version: BLOB_VERSION, ...entry }), [entry.token]),
     remove: () => keyring.remove(account),
     removeIfOwner: async (...owners) => {
       const current = await load();

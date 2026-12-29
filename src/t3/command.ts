@@ -34,8 +34,8 @@ read it without a prompt (macOS trusts /usr/bin/security for the entry; an
 unlocked Secret Service collection is open to your processes). Without a
 working keyring it falls back to --once and says so on stderr; it never writes
 the token to a file. Parallel runs refresh the token under a lockfile in
-$XDG_RUNTIME_DIR (or the OS tmpdir) and share it; a run that cannot get the
-lock within 15s falls back to --once.
+$XDG_RUNTIME_DIR (else a private llm-budget-<uid> dir in the OS tmpdir) and
+share it; a run that cannot get the lock within 15s falls back to --once.
 
 A session is only minted for a loopback URL (localhost, 127.0.0.0/8, ::1);
 other hosts need LLM_BUDGET_T3_TOKEN. List or revoke sessions with

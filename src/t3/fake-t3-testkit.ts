@@ -198,6 +198,8 @@ export interface FakeT3CliOptions {
   issueDelayMs?: number;
   /** JS run inside the fake before `auth session issue` answers (e.g. to touch the fake keyring). */
   beforeIssue?: string;
+  /** JS run inside the fake before `auth session revoke` answers. */
+  beforeRevoke?: string;
   /** `auth session issue` fails with exit status 1 (after `beforeIssue`). */
   issueFails?: boolean;
   /** `auth session revoke` fails with exit status 1. */
@@ -233,6 +235,7 @@ if (command === "auth session issue") {
   const token = tokens[Math.min(n, tokens.length) - 1];
   process.stdout.write(JSON.stringify({ sessionId: "sess-fake-" + n, token, expiresAt }));
 } else if (command === "auth session revoke") {
+  ${options.beforeRevoke ?? ""}
   if (${JSON.stringify(options.revokeFails === true)}) { process.stderr.write("revoke failed\\n"); process.exit(1); }
   process.stdout.write("Revoked.\\n");
 } else {
@@ -245,6 +248,14 @@ if (command === "auth session issue") {
 }
 
 export type FakeKeyringBackend = "secret-tool" | "security";
+
+/** Scripted races for the `secret-tool` fake; writes are counted from 1 (the probe is usually write 1). */
+export interface FakeKeyringOptions {
+  /** Right after the n-th write lands, replace the entry with `secret`, as a parallel run's write would. */
+  clobberAfterWrite?: { write: number; secret: string };
+  /** Hold the n-th write this long before it lands (the call is logged first). */
+  slowWrite?: { write: number; delayMs: number };
+}
 
 export interface FakeKeyring {
   /** Env for the CLI: LLM_BUDGET_KEYRING_BIN and LLM_BUDGET_KEYRING_BACKEND. */
@@ -272,6 +283,7 @@ export function writeFakeKeyring(
   dir: string,
   backend: FakeKeyringBackend,
   state: "ok" | "unavailable" | "save-fails" = "ok",
+  options: FakeKeyringOptions = {},
 ): FakeKeyring {
   const bin = join(dir, `fake-${backend}.cjs`);
   const log = join(dir, "keyring-calls.log");
@@ -304,8 +316,12 @@ if (${JSON.stringify(backend)} === "secret-tool") {
     let n = 1;
     for (;; n++) { try { fs.mkdirSync(writes + "-" + n); break; } catch {} }
     if (${JSON.stringify(state === "save-fails")} && n > 1) { process.stderr.write("secret-tool: cannot store " + secret + "\\n"); process.exit(1); }
+    const slow = ${JSON.stringify(options.slowWrite ?? null)};
+    if (slow && slow.write === n) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, slow.delayMs);
     store[key] = secret;
     save(store);
+    const clobber = ${JSON.stringify(options.clobberAfterWrite ?? null)};
+    if (clobber && clobber.write === n) { store[key] = clobber.secret; save(store); }
   } else if (command === "clear") {
     delete store[key];
     save(store);

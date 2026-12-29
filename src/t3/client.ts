@@ -60,6 +60,8 @@ const CACHED_LABEL = "llm-budget t3 (cached)";
 /** A cached token with less time left than this is replaced, not used. */
 const MIN_REMAINING_MS = 5 * 60_000;
 const REVOKE_ON_SIGNAL_TIMEOUT_MS = 3_000;
+/** How long a signal waits for an in-flight keyring write and the cleanup after it. */
+const CLEANUP_ON_SIGNAL_TIMEOUT_MS = 5_000;
 /** Printable ASCII without spaces: safe in an HTTP header, nothing to inject. */
 const HEADER_SAFE_TOKEN = /^[\x21-\x7e]+$/;
 
@@ -356,14 +358,20 @@ const GUARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 /**
  * Signal handling for one run that may mint a session. While a mint is in
  * flight, or its session is neither stored nor revoked yet, a signal revokes
- * it (waiting briefly for the mint to name its session id) before exiting
- * like the signal would. Otherwise a signal just exits; `process.exit` runs
- * the cache lock's exit hook either way.
+ * it (waiting briefly for the mint to name its session id), then runs the
+ * registered keyring cleanup, before exiting like the signal would. Otherwise
+ * a signal just exits; `process.exit` runs the cache lock's exit hook either
+ * way.
  */
 interface SignalGuard {
   /** Mint a session; until `settle`, a signal revokes it. */
   issue: (ttl: string, label: string) => Promise<IssuedSession>;
-  /** The minted session is stored or revoked: a signal no longer revokes it. */
+  /**
+   * Until `settle`, a signal also runs `cleanup` (bounded) after the revoke,
+   * e.g. to drop a keyring entry naming the session it just revoked.
+   */
+  onSignal: (cleanup: () => Promise<void>) => void;
+  /** The minted session is stored or revoked: a signal no longer revokes it or cleans up. */
   settle: () => void;
   /**
    * Resolves at once, unless a signal came in: then never, so the main flow
@@ -385,15 +393,18 @@ function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T
 
 function signalGuard(t3Bin: string): SignalGuard {
   let pending: Promise<string | null> | null = null;
+  let cleanup: (() => Promise<void>) | null = null;
   let exiting = false;
   const checkpoint = (): Promise<void> => (exiting ? new Promise<void>(() => {}) : Promise.resolve());
   const onSignal = (signal: (typeof GUARDED_SIGNALS)[number]): void => {
     if (exiting) return;
     exiting = true;
     const session = pending;
+    const clean = cleanup;
     void (async () => {
       const sessionId = session === null ? null : await withTimeout(session, REVOKE_ON_SIGNAL_TIMEOUT_MS, null);
       if (sessionId !== null) await revokeSession(t3Bin, sessionId, REVOKE_ON_SIGNAL_TIMEOUT_MS);
+      if (clean !== null) await withTimeout(clean(), CLEANUP_ON_SIGNAL_TIMEOUT_MS, undefined);
     })().finally(() => process.exit(SIGNAL_EXIT_CODES[signal]));
   };
   for (const signal of GUARDED_SIGNALS) process.on(signal, onSignal);
@@ -408,8 +419,12 @@ function signalGuard(t3Bin: string): SignalGuard {
       await checkpoint();
       return issued;
     },
+    onSignal: (fn) => {
+      cleanup = fn;
+    },
     settle: () => {
       pending = null;
+      cleanup = null;
     },
     checkpoint,
     dispose: () => {
@@ -480,11 +495,19 @@ type Refresh =
   /** Minted and stored. */
   | { kind: "stored"; issued: IssuedSession };
 
+const lostRace = (): string =>
+  "llm-budget: another llm-budget run stored its own T3 token at the same time; using this run's token once, then revoking it.";
+
 /**
  * Under the cache lock: re-read the cache (another run may have refreshed it
  * while we waited), retire the old entry, mint, and store. Entries are only
  * removed while they still belong to this run. Without the lock nothing is
  * minted for the cache.
+ *
+ * The lock is not what keeps sessions from leaking (a stale takeover can let
+ * two runs in): the cache is re-read before the placeholder is written and
+ * before the save, and read back after it. A run whose session is not the
+ * stored one afterwards uses it once and revokes it.
  */
 async function refreshUnderLock(
   t3Bin: string,
@@ -495,34 +518,56 @@ async function refreshUnderLock(
   const { cache, ttl } = mode;
   const acquired = await mode.lock();
   if (!acquired.ok) return { kind: "once", note: onceNote(`could not lock the token cache (${acquired.reason})`) };
+  // Each step may take a keyring or `t3` timeout: keep the lock from looking stale.
+  const step = <T>(value: T): T => {
+    acquired.lock.touch();
+    return value;
+  };
+  const usableTheirs = (load: CacheLoad, ours: string | null): CachedToken | null => {
+    const usable = usableEntry(load, Date.now());
+    return usable && usable.sessionId !== rejected && usable.sessionId !== ours ? usable : null;
+  };
   try {
-    const loaded = await cache.load();
+    const loaded = step(await cache.load());
     if (loaded.kind === "unavailable") return { kind: "once", note: noKeyring(loaded.reason) };
-    const usable = usableEntry(loaded, Date.now());
-    if (usable && usable.sessionId !== rejected) return { kind: "theirs", token: usable.token };
+    const usable = usableTheirs(loaded, null);
+    if (usable) return { kind: "theirs", token: usable.token };
     if (loaded.kind === "hit") {
       // Expired, too close to expiry, or rejected: revoke it while it is still valid, then drop it.
-      if (Date.parse(loaded.entry.expiresAt) > Date.now()) await revokeSession(t3Bin, loaded.entry.sessionId);
-      await cache.removeIfOwner(loaded.entry.sessionId);
+      if (Date.parse(loaded.entry.expiresAt) > Date.now()) step(await revokeSession(t3Bin, loaded.entry.sessionId));
+      step(await cache.removeIfOwner(loaded.entry.sessionId));
+      // A run that took the lock over may have stored a token meanwhile: never clobber it with the placeholder.
+      const again = usableTheirs(step(await cache.load()), null);
+      if (again) return { kind: "theirs", token: again.token };
     }
     // Check the keyring takes a write before minting a long-lived token for it.
-    const probe = await cache.probeWritable();
+    const probe = step(await cache.probeWritable());
     if (!probe.ok) return { kind: "once", note: noKeyring(probe.reason) };
+    guard.onSignal(async () => {
+      await cache.removeIfOwner(probe.nonce);
+    });
     let issued: IssuedSession;
     try {
-      issued = await guard.issue(ttl.text, CACHED_LABEL);
+      issued = step(await guard.issue(ttl.text, CACHED_LABEL));
     } catch (error) {
       await cache.removeIfOwner(probe.nonce);
+      guard.settle();
       throw error;
     }
-    // A run that took our lock over as stale may have stored a token meanwhile: prefer it.
-    const current = await cache.load();
-    const theirs = usableEntry(current, Date.now());
-    if (theirs && theirs.sessionId !== issued.sessionId && theirs.sessionId !== rejected) {
+    const unsaved = async (seen: CacheLoad): Promise<Refresh> => {
+      // The caller revokes the session after one use; clear our placeholder or entry if still there.
+      step(await cache.removeIfOwner(probe.nonce, issued.sessionId));
+      return { kind: "unsaved", issued, note: seen.kind === "unavailable" ? noKeyring(seen.reason) : lostRace() };
+    };
+    // Only overwrite our own placeholder: anything else is another run's write.
+    const current = step(await cache.load());
+    const theirs = usableTheirs(current, issued.sessionId);
+    if (theirs) {
       await revokeSession(t3Bin, issued.sessionId);
       guard.settle();
       return { kind: "theirs", token: theirs.token };
     }
+    if (!(current.kind === "pending" && current.nonce === probe.nonce)) return await unsaved(current);
     const entry: CachedToken = {
       token: issued.token,
       sessionId: issued.sessionId,
@@ -530,12 +575,24 @@ async function refreshUnderLock(
       scope: TOKEN_SCOPE,
     };
     await guard.checkpoint();
-    const saveFailed = await cache.save(entry);
+    const saving = cache.save(entry);
+    // A signal from here on revokes the session, so it must not stay stored:
+    // wait for the write, then drop the entry if it is ours.
+    guard.onSignal(async () => {
+      await saving;
+      await cache.removeIfOwner(probe.nonce, issued.sessionId);
+    });
+    const saveFailed = step(await saving);
+    await guard.checkpoint();
     if (saveFailed !== null) {
       // The caller revokes the session after one use; clear our placeholder (or a half-written entry).
-      await cache.removeIfOwner(probe.nonce, issued.sessionId);
+      step(await cache.removeIfOwner(probe.nonce, issued.sessionId));
       return { kind: "unsaved", issued, note: noKeyring(saveFailed) };
     }
+    // Read it back: if another run's write replaced ours, nobody would hold or revoke our session.
+    const stored = step(await cache.load());
+    await guard.checkpoint();
+    if (!(stored.kind === "hit" && stored.entry.sessionId === issued.sessionId)) return await unsaved(stored);
     guard.settle();
     return { kind: "stored", issued };
   } finally {

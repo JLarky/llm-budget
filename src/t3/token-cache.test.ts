@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { chmodSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import { tempHome } from "../test-home.js";
 import { writeFakeKeyring } from "./fake-t3-testkit.js";
@@ -68,4 +70,21 @@ test("the security keyring refuses names it would have to rewrite", async () => 
   const cache = keyringTokenCache(keyring, ORIGIN);
   assert.equal(await cache.save(entry("sess-1")), null);
   assert.equal((await cache.load()).kind, "hit");
+});
+
+test("a failed save never quotes the token, even when the tool quotes only the token", async () => {
+  const home = tempHome("llm-budget-redact-token-");
+  const bin = join(home, "quote-token.cjs");
+  // Quotes only the token field of the blob it was given, not the whole blob.
+  writeFileSync(
+    bin,
+    `#!${process.execPath}\nconst blob = JSON.parse(require("node:fs").readFileSync(0, "utf8"));\nprocess.stderr.write("cannot store token " + blob.token + " now\\n");\nprocess.exit(1);\n`,
+  );
+  chmodSync(bin, 0o755);
+  const choice = keyringFromEnv({ LLM_BUDGET_KEYRING_BIN: bin, LLM_BUDGET_KEYRING_BACKEND: "secret-tool" }, "linux");
+  assert.ok(choice.ok);
+  const cache = keyringTokenCache(choice.keyring, ORIGIN);
+  const reason = String(await cache.save(entry("sess-1")));
+  assert.match(reason, /store failed: cannot store token \[redacted\] now$/);
+  assert.ok(!reason.includes("tok-xyz"));
 });

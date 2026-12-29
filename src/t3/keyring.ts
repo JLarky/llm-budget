@@ -24,8 +24,11 @@ export type KeyringRead =
 export interface Keyring {
   backend: KeyringBackend;
   read: (account: string) => Promise<KeyringRead>;
-  /** Resolves to null when stored, else a short reason it was not. */
-  write: (account: string, label: string, secret: string) => Promise<string | null>;
+  /**
+   * Resolves to null when stored, else a short reason it was not. The reason
+   * never quotes `secret` or any of `redact` (e.g. the token inside it).
+   */
+  write: (account: string, label: string, secret: string, redact?: string[]) => Promise<string | null>;
   /** Resolves to true when an entry was deleted (or none was there to delete). */
   remove: (account: string) => Promise<boolean>;
 }
@@ -68,13 +71,16 @@ const LONG_HEX = /[0-9a-f]{32,}/gi;
 
 /**
  * First line of the tool's stderr, short: enough to say why without dumping
- * output. `secret` (if given) and long hex runs are redacted; with
+ * output. Every non-empty string in `secrets` (the whole stored blob, the
+ * token inside it) and long hex runs are redacted, longest first; with
  * `quoteStderr` false only the exit status is used.
  */
-function toolReason(bin: string, action: string, run: ToolRun, secret = "", quoteStderr = true): string {
+function toolReason(bin: string, action: string, run: ToolRun, secrets: string[] = [], quoteStderr = true): string {
   if (run.code === null) return `${bin} ${action} timed out (is the keyring locked?)`;
   const first = quoteStderr ? run.stderr.split("\n").find((part) => part.trim() !== "")?.trim() : undefined;
-  const line = (secret === "" ? first : first?.split(secret).join("[redacted]"))?.replace(LONG_HEX, "[redacted]").slice(0, 200);
+  const ordered = secrets.filter((secret) => secret !== "").sort((a, b) => b.length - a.length);
+  const scrubbed = ordered.reduce((text, secret) => text?.split(secret).join("[redacted]"), first);
+  const line = scrubbed?.replace(LONG_HEX, "[redacted]").slice(0, 200);
   return line ? `${bin} ${action} failed: ${line}` : `${bin} ${action} exited with status ${run.code}`;
 }
 
@@ -101,11 +107,11 @@ function secretToolKeyring(bin: string): Keyring {
       if (run.stderr.trim() === "" && run.code !== null) return { kind: "missing" };
       return { kind: "unavailable", reason: toolReason(bin, "lookup", run) };
     },
-    write: async (account, label, secret) => {
+    write: async (account, label, secret, redact = []) => {
       // secret-tool reads the secret from stdin when stdin is not a terminal.
       const outcome = await tryRun(bin, ["store", `--label=${label}`, ...attributes(account)], secret);
       if (!outcome.ran) return outcome.reason;
-      return outcome.run.code === 0 ? null : toolReason(bin, "store", outcome.run, secret);
+      return outcome.run.code === 0 ? null : toolReason(bin, "store", outcome.run, [secret, ...redact]);
     },
     remove: async (account) => {
       const outcome = await tryRun(bin, ["clear", ...attributes(account)]);
@@ -156,7 +162,7 @@ function securityKeyring(bin: string): Keyring {
       const outcome = await tryRun(bin, ["-i"], `${command}\n`);
       if (!outcome.ran) return outcome.reason;
       // Interactive mode may echo the command, hex secret included: quote no stderr.
-      if (outcome.run.code !== 0) return toolReason(bin, "-i add-generic-password", outcome.run, secret, false);
+      if (outcome.run.code !== 0) return toolReason(bin, "-i add-generic-password", outcome.run, [], false);
       // Interactive mode may exit 0 after a failed command: read it back to be sure.
       const check = await read(account);
       if (check.kind === "found" && check.secret === secret) return null;

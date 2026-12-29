@@ -411,12 +411,20 @@ file.
 
 Parallel runs share one token. Refreshing it (read the keyring, mint, store)
 happens under a lock: an `O_EXCL` lockfile (mode 0600, holding only a pid and
-a nonce) under `$XDG_RUNTIME_DIR`, else the OS tmpdir, one per T3 origin.
-Other runs wait for it (up to 15 seconds), then reuse the token it stored. A
-lock whose process is gone is taken over; if the lock cannot be had in time
-the run falls back to `--once` with a note on stderr and stores nothing. A run
-only ever deletes a keyring entry that is still its own, and a session minted
-but not yet stored is revoked if the run gets SIGINT, SIGTERM or SIGHUP.
+a nonce), one per T3 origin, in `$XDG_RUNTIME_DIR`, else in a private
+`llm-budget-<uid>` directory under the OS tmpdir. Either directory must be a
+real directory (not a symlink) owned by you with no group or other access;
+otherwise the run falls back to `--once` with a note on stderr. Other runs
+wait for the lock (up to 15 seconds), then reuse the token it stored. A lock
+whose process is gone, or that has not been touched for 10 minutes, is taken
+over; if the lock cannot be had in time (including a stale lock that cannot
+be removed) the run falls back to `--once` with a note on stderr and stores
+nothing. The lock only saves work: a run also reads the keyring back after
+storing, and if another run's token replaced its own it uses its token once
+and revokes it, so no session is left unstored and unrevoked. A run only ever
+deletes a keyring entry that is still its own, and a session minted but not
+yet stored is revoked if the run gets SIGINT, SIGTERM or SIGHUP (if the
+signal lands while the token is being stored, the entry is removed again).
 
 - `--once`: mint a 2-minute session, use it, and revoke it, also when
   interrupted with Ctrl-C or SIGTERM. The keyring is not read or written and
