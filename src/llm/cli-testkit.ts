@@ -11,11 +11,11 @@ export interface CliResult {
  * Run the compiled CLI (`dist/llm/cli.js`) in a temp HOME. Only valid after
  * `tsc`, which `npm test` guarantees.
  */
-export function runCli(args: string[], home: string): Promise<CliResult> {
+export function runCli(args: string[], home: string, env: NodeJS.ProcessEnv = {}): Promise<CliResult> {
   const cli = fileURLToPath(new URL("./cli.js", import.meta.url));
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [cli, ...args], {
-      env: { ...process.env, HOME: home },
+      env: { ...process.env, ...env, HOME: home },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";

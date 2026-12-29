@@ -304,6 +304,7 @@ Every agent supports `install | uninstall | help` under its scope.
 | `llm-budget grok install` | register Grok CLI hooks |
 | `llm-budget grok uninstall` | remove Grok CLI hooks |
 | `llm-budget watchdog [--interval <duration>] [--once]` | stop running Codex sessions on trip |
+| `llm-budget t3 [--url <url>]` | usage limits from the running T3 Code server, as JSON |
 
 Claude Code, Codex, Cursor Agent, and Grok CLI share
 `~/.config/llm-budget/config.jsonc`. Cursor Agent and Grok CLI each keep their
@@ -322,6 +323,60 @@ provider-specific commands, and their hooks register in their own files
 | | `llm-budget cursor status` | `llm-budget grok status` | provider-specific status |
 | | `llm-budget cursor spending` | | raw period usage from the API as JSON |
 | | `llm-budget cursor history` | | recorded local events |
+
+## Usage limits for agents (T3 Code)
+
+To check usage limits, run `llm-budget t3`. It prints one JSON document on
+stdout with the limits the locally running T3 Code
+server already tracks: the same numbers as the Limits section of its Usage
+page (Codex and Claude session/weekly, Grok Build, Antigravity Gemini weekly,
+and so on). No browser needed.
+
+```sh
+llm-budget t3                          # default http://localhost:3773
+llm-budget t3 --url http://127.0.0.1:3773
+```
+
+```jsonc
+{
+  "version": 1,
+  "source": "t3",
+  "url": "http://localhost:3773",
+  "fetchedAt": "2026-12-29T01:31:38.116Z",
+  "providers": [
+    {
+      "id": "claudeAgent", "driver": "claudeAgent", "name": "Claude",
+      "checkedAt": "2026-12-29T01:29:17.667Z", "status": "available",
+      "windows": [
+        { "id": "five_hour", "kind": "session", "label": "Session",
+          "usedPercent": 11, "leftPercent": 89,
+          "resetsAt": "2026-12-29T05:20:00.000Z", "windowDurationMins": 300,
+          "windowElapsedPercent": 23.88, "pace": "under" }
+      ]
+    }
+  ]
+}
+```
+
+- `kind` is `session`, `weekly`, `monthly` or `other`.
+- `pace` compares `usedPercent` with `windowElapsedPercent`, like T3's pace
+  marker: `ahead` (more than 5 points over, spending faster than the window
+  elapses), `under` (more than 5 points under), else `on`. It is left out when
+  T3 does not report both `resetsAt` and `windowDurationMins`.
+- A provider with `"status": "unavailable"` carries an `error`; after a failed
+  probe its `windows` are the last good reading.
+- On failure the command exits 1 and prints
+  `{"version":1,"source":"t3","url":...,"error":{"code":...,"message":...}}`.
+  Codes: `t3_unreachable` (server not running), `t3_auth_failed`,
+  `t3_cli_unavailable` (no `t3` CLI to mint a session), `t3_rpc_failed`,
+  `t3_protocol_error`.
+
+How it works: it mints a 2-minute, read-only (`orchestration:read`) session
+with `t3 auth session issue`, calls T3's `server.getConfig` RPC over `/ws`,
+and revokes the session. It never calls provider APIs itself and never prints
+the token. `LLM_BUDGET_T3_URL` sets the default URL, `LLM_BUDGET_T3_BIN` the
+`t3` executable, and `LLM_BUDGET_T3_TOKEN` an existing bearer token to use
+instead of minting one (needed for a server on another machine).
 
 ## Development
 
