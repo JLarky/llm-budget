@@ -30,6 +30,8 @@ export interface T3ProviderUsage {
   checkedAt: string;
   status: "available" | "unavailable";
   error?: string;
+  /** Set when T3 reports the provider available but with no limit windows. */
+  note?: string;
   windows: T3UsageWindow[];
 }
 
@@ -57,6 +59,9 @@ const ProviderSchema = v.object({
   instanceId: v.string(),
   driver: v.optional(v.string()),
   displayName: v.optional(v.string()),
+  enabled: v.optional(v.boolean()),
+  installed: v.optional(v.boolean()),
+  availability: v.optional(v.string()),
   usageLimits: v.optional(UsageLimitsSchema),
 });
 
@@ -133,11 +138,24 @@ function unavailableMessage(reason: string, message: string | undefined): string
   return `Limits unavailable (${reason}).`;
 }
 
+/**
+ * Mirrors T3's `providersWithLimits` (packages/shared/src/usageLimits.ts):
+ * only enabled, installed, available providers that carry `usageLimits`
+ * appear on the Usage page.
+ */
 export function mapProvider(raw: JsonValue, nowMs: number): T3ProviderUsage | null {
   const parsed = v.safeParse(ProviderSchema, raw);
-  if (!parsed.success || parsed.output.usageLimits === undefined) return null;
+  if (!parsed.success) return null;
   const provider = parsed.output;
-  const limits = parsed.output.usageLimits;
+  const limits = provider.usageLimits;
+  if (
+    provider.enabled !== true ||
+    provider.installed !== true ||
+    provider.availability === "unavailable" ||
+    limits === undefined
+  ) {
+    return null;
+  }
   const rawWindows = asJsonArray(asJsonObject(asJsonObject(raw)?.usageLimits)?.windows) ?? [];
   const windows: T3UsageWindow[] = [];
   for (const rawWindow of rawWindows) {
@@ -154,14 +172,15 @@ export function mapProvider(raw: JsonValue, nowMs: number): T3ProviderUsage | nu
   };
   if (limits.unavailable) {
     result.error = unavailableMessage(limits.unavailable.reason, limits.unavailable.message);
+  } else if (windows.length === 0) {
+    result.note = "T3 has not reported any limit windows for this provider yet.";
   }
   return result;
 }
 
 /**
- * Providers that report usage limits, in T3's order. Providers without a
- * `usageLimits` block (disabled or not installed) are left out, as on the
- * Usage page. Returns null when the payload is not a T3 server config.
+ * Providers on T3's Usage page, in T3's order (see `mapProvider` for the
+ * filter). Returns null when the payload is not a T3 server config.
  */
 export function mapServerConfig(config: JsonValue, nowMs: number): T3ProviderUsage[] | null {
   const rawProviders = asJsonArray(asJsonObject(config)?.providers);

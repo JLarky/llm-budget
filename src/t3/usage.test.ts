@@ -6,6 +6,8 @@ import { elapsedShare, mapServerConfig, mapWindow, paceOf } from "./usage.js";
 const NOW = Date.parse("2026-12-29T01:00:00.000Z");
 const HOUR_MS = 3_600_000;
 
+const EMPTY_LIMITS = { checkedAt: "2026-12-29T00:55:00.000Z", windows: [] };
+
 /** Trimmed from a real `server.getConfig` reply (T3 Code 0.1.16). */
 const CONFIG_FIXTURE = parseJsonText(
   JSON.stringify({
@@ -17,6 +19,8 @@ const CONFIG_FIXTURE = parseJsonText(
         driver: "codex",
         displayName: "Codex",
         enabled: true,
+        installed: true,
+        availability: "available",
         status: "ready",
         models: [{ slug: "ignored" }],
         usageLimits: {
@@ -40,6 +44,8 @@ const CONFIG_FIXTURE = parseJsonText(
         instanceId: "antigravity",
         driver: "antigravity",
         displayName: "Antigravity",
+        enabled: true,
+        installed: true,
         usageLimits: {
           checkedAt: "2026-12-29T00:58:00.000Z",
           windows: [
@@ -60,6 +66,8 @@ const CONFIG_FIXTURE = parseJsonText(
         instanceId: "opencode",
         driver: "opencode",
         displayName: "OpenCode",
+        enabled: true,
+        installed: true,
         usageLimits: {
           checkedAt: "2026-12-29T00:57:00.000Z",
           windows: [],
@@ -70,13 +78,27 @@ const CONFIG_FIXTURE = parseJsonText(
         instanceId: "claudeAgent",
         driver: "claudeAgent",
         displayName: "Claude",
+        enabled: true,
+        installed: true,
         usageLimits: {
           checkedAt: "2026-12-29T00:56:00.000Z",
           windows: [{ id: "five_hour", kind: "session", label: "Session", usedPercent: 40 }],
           unavailable: { reason: "probeFailed", message: "HTTP 429 from usage API" },
         },
       },
-      { instanceId: "kiro", driver: "kiro", displayName: "Kiro", enabled: false },
+      // Left out like on T3's Usage page: disabled, not installed, unavailable.
+      { instanceId: "kiro", driver: "kiro", enabled: false, installed: true, usageLimits: EMPTY_LIMITS },
+      { instanceId: "cursor", driver: "cursor", enabled: true, installed: false, usageLimits: EMPTY_LIMITS },
+      {
+        instanceId: "grok",
+        driver: "grok",
+        enabled: true,
+        installed: true,
+        availability: "unavailable",
+        usageLimits: EMPTY_LIMITS,
+      },
+      { instanceId: "copilot", driver: "copilot", enabled: true, installed: true },
+      { instanceId: "gemini", driver: "gemini", enabled: true, installed: true, usageLimits: EMPTY_LIMITS },
     ],
   }),
 );
@@ -86,8 +108,17 @@ test("mapServerConfig keeps providers with usage limits, in T3 order", () => {
   assert.ok(providers);
   assert.deepEqual(
     providers.map((p) => p.id),
-    ["codex", "antigravity", "opencode", "claudeAgent"],
+    ["codex", "antigravity", "opencode", "claudeAgent", "gemini"],
   );
+});
+
+test("mapServerConfig notes an available provider with no windows", () => {
+  const providers = mapServerConfig(CONFIG_FIXTURE, NOW) ?? [];
+  const gemini = providers.find((p) => p.id === "gemini");
+  assert.equal(gemini?.status, "available");
+  assert.deepEqual(gemini?.windows, []);
+  assert.match(gemini?.note ?? "", /not reported any limit windows/);
+  assert.equal(providers.find((p) => p.id === "codex")?.note, undefined);
 });
 
 test("mapServerConfig maps windows with left percent and pace", () => {
