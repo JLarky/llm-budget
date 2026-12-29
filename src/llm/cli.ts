@@ -49,6 +49,7 @@ import { spendingCommand as cursorSpendingCommand } from "../commands/spending.j
 import { handleHook, readStdinJson } from "../hook.js";
 import { grokScope, grokStatusSection } from "../grok/scope.js";
 import { grokDenyJson, installGrokHook } from "../grok/install.js";
+import { t3Command } from "../t3/command.js";
 
 async function main(): Promise<void> {
   // Piping into `head` and friends closes stdout early; exit quietly on EPIPE
@@ -114,6 +115,17 @@ async function main(): Promise<void> {
     case "grok":
       await grokScope(rest);
       return;
+    case "t3": {
+      // Machine-readable: stdout carries exactly one JSON document (or help).
+      // Notes and warnings go to stderr only, so stdout stays parseable.
+      const result = await t3Command(rest, process.env, (line) => process.stderr.write(`${line}\n`));
+      // The result is final and any minted session is revoked. Exit as soon as
+      // stdout is flushed: Node's WebSocket close() waits without a time limit
+      // for the peer's close reply and would otherwise keep the process alive.
+      setTimeout(() => process.exit(result.exitCode), 5_000).unref();
+      process.stdout.write(result.output, () => process.exit(result.exitCode));
+      return;
+    }
     case "watchdog": {
       const once = rest.includes("--once");
       const intervalFlag = rest.indexOf("--interval");
@@ -293,6 +305,8 @@ Usage:
   llm-budget                    Live status for Claude, Codex, Copilot, Cursor, and Grok
   llm-budget status | usage     Same as the bare invocation
   llm-budget install            Register Claude, Codex, Cursor, and Grok guards
+  llm-budget t3 [--url <url>]   Usage limits from the running T3 Code server, as JSON
+                                (for agents; see \`llm-budget t3 --help\`)
   llm-budget help               This text
 
 Scopes \u2014 every agent supports: install | uninstall | help
