@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import type { WebSocket as UndiciWebSocket, WebSocketInit } from "undici-types";
 import * as v from "valibot";
 import { asJsonObject, parseJsonText, type JsonValue } from "../json-value.js";
+import type { LockAcquire } from "./cache-lock.js";
 import type { CacheLoad, CachedToken, TokenCache, TokenTtl } from "./token-cache.js";
 
 /**
@@ -12,10 +13,12 @@ import type { CacheLoad, CachedToken, TokenCache, TokenTtl } from "./token-cache
  *    names the orchestration protocol version `/ws` expects.
  * 2. A bearer token: by default a cached `orchestration:read` token from the
  *    OS keyring, else one freshly minted with `t3 auth session issue` (T3's
- *    supported way to give a local headless client access) and cached. With
- *    --once the token lives 2 minutes and is revoked when we are done (also
- *    on SIGINT/SIGTERM). A minted token is only sent to a loopback host and
- *    never printed.
+ *    supported way to give a local headless client access) and cached. A
+ *    cross-process lock covers "read the cache, mint, store" so parallel runs
+ *    mint one token between them. With --once the token lives 2 minutes and
+ *    is revoked when we are done. A minted session nobody holds yet is
+ *    revoked on SIGINT/SIGTERM/SIGHUP. A minted token is only sent to a
+ *    loopback host and never printed.
  * 3. `GET /api/auth/session` with that token tells a bad token apart from a
  *    broken socket (a refused WebSocket upgrade only surfaces as close 1006).
  * 4. One Effect RPC request, `server.getConfig`, over `/ws`.
@@ -67,7 +70,13 @@ export type T3TokenMode =
   /** --once: a 2-minute session, revoked afterwards; the keyring is not touched. */
   | { kind: "once" }
   /** Default: reuse the keyring's token, or mint one for `ttl` and store it. */
-  | { kind: "cached"; cache: TokenCache | { unavailable: string }; ttl: TokenTtl };
+  | {
+      kind: "cached";
+      cache: TokenCache | { unavailable: string };
+      ttl: TokenTtl;
+      /** Take the cross-process cache lock (see cache-lock.ts). */
+      lock: () => Promise<LockAcquire>;
+    };
 
 export interface T3ClientOptions {
   /** Base URL of the T3 server, e.g. http://localhost:3773. Only its origin is used. */
@@ -165,7 +174,7 @@ function runT3(t3Bin: string, args: string[], timeoutMs = CLI_TIMEOUT_MS): Promi
     execFile(
       t3Bin,
       args,
-      { encoding: "utf8", timeout: timeoutMs, maxBuffer: 1024 * 1024 },
+      { encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 1024 * 1024 },
       (error, stdout) => {
         if (error) reject(error);
         else resolve(stdout);
@@ -341,18 +350,71 @@ function redacted(error: Error, token: string): T3Error {
   return new T3Error(code, error.message.split(token).join("[redacted]"));
 }
 
-/** Revoke the minted session if the user interrupts, then exit like the signal would. */
-function revokeOnSignal(t3Bin: string, sessionId: string): () => void {
-  const onSignal = (signal: NodeJS.Signals): void => {
-    void revokeSession(t3Bin, sessionId, REVOKE_ON_SIGNAL_TIMEOUT_MS).finally(() =>
-      process.exit(signal === "SIGINT" ? 130 : 143),
-    );
+const SIGNAL_EXIT_CODES = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 } as const;
+const GUARDED_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+
+/**
+ * Signal handling for one run that may mint a session. While a mint is in
+ * flight, or its session is neither stored nor revoked yet, a signal revokes
+ * it (waiting briefly for the mint to name its session id) before exiting
+ * like the signal would. Otherwise a signal just exits; `process.exit` runs
+ * the cache lock's exit hook either way.
+ */
+interface SignalGuard {
+  /** Mint a session; until `settle`, a signal revokes it. */
+  issue: (ttl: string, label: string) => Promise<IssuedSession>;
+  /** The minted session is stored or revoked: a signal no longer revokes it. */
+  settle: () => void;
+  /**
+   * Resolves at once, unless a signal came in: then never, so the main flow
+   * stops (stores nothing, prints nothing) while the handler revokes and exits.
+   */
+  checkpoint: () => Promise<void>;
+  dispose: () => void;
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(fallback), ms);
+    void promise.then(
+      (value) => resolve(value),
+      () => resolve(fallback),
+    ).finally(() => clearTimeout(timer));
+  });
+}
+
+function signalGuard(t3Bin: string): SignalGuard {
+  let pending: Promise<string | null> | null = null;
+  let exiting = false;
+  const checkpoint = (): Promise<void> => (exiting ? new Promise<void>(() => {}) : Promise.resolve());
+  const onSignal = (signal: (typeof GUARDED_SIGNALS)[number]): void => {
+    if (exiting) return;
+    exiting = true;
+    const session = pending;
+    void (async () => {
+      const sessionId = session === null ? null : await withTimeout(session, REVOKE_ON_SIGNAL_TIMEOUT_MS, null);
+      if (sessionId !== null) await revokeSession(t3Bin, sessionId, REVOKE_ON_SIGNAL_TIMEOUT_MS);
+    })().finally(() => process.exit(SIGNAL_EXIT_CODES[signal]));
   };
-  process.once("SIGINT", onSignal);
-  process.once("SIGTERM", onSignal);
-  return () => {
-    process.off("SIGINT", onSignal);
-    process.off("SIGTERM", onSignal);
+  for (const signal of GUARDED_SIGNALS) process.on(signal, onSignal);
+  return {
+    issue: async (ttl, label) => {
+      const issuing = issueSession(t3Bin, ttl, label);
+      pending = issuing.then(
+        (issued) => issued.sessionId,
+        () => null,
+      );
+      const issued = await issuing;
+      await checkpoint();
+      return issued;
+    },
+    settle: () => {
+      pending = null;
+    },
+    checkpoint,
+    dispose: () => {
+      for (const signal of GUARDED_SIGNALS) process.off(signal, onSignal);
+    },
   };
 }
 
@@ -372,101 +434,165 @@ async function readConfig(baseUrl: URL, wsUrl: URL, token: string): Promise<Json
 
 type ConfigReader = (token: string) => Promise<JsonValue>;
 
-/** Today's --once flow: a 2-minute session, revoked afterwards and on SIGINT/SIGTERM. */
-async function withOnceSession(t3Bin: string, read: ConfigReader): Promise<JsonValue> {
-  const issued = await issueSession(t3Bin, ONCE_TTL, ONCE_LABEL);
-  return await usingRevokedSession(t3Bin, issued, read);
+/** The --once flow: a 2-minute session, revoked afterwards (and on a signal). */
+async function withOnceSession(t3Bin: string, guard: SignalGuard, read: ConfigReader): Promise<JsonValue> {
+  const issued = await guard.issue(ONCE_TTL, ONCE_LABEL);
+  return await usingRevokedSession(t3Bin, guard, issued, read);
 }
 
-async function usingRevokedSession(t3Bin: string, issued: IssuedSession, read: ConfigReader): Promise<JsonValue> {
-  const stopSignalRevoke = revokeOnSignal(t3Bin, issued.sessionId);
+async function usingRevokedSession(
+  t3Bin: string,
+  guard: SignalGuard,
+  issued: IssuedSession,
+  read: ConfigReader,
+): Promise<JsonValue> {
   try {
     return await read(issued.token);
   } finally {
     await revokeSession(t3Bin, issued.sessionId);
-    stopSignalRevoke();
+    guard.settle();
   }
 }
 
 export function storeWarning(ttl: string): string {
-  return `llm-budget: storing a T3 read token (${TOKEN_SCOPE}, expires in ${ttl}) in the OS keyring. Anyone who can read your keyring can read T3 data. Use 'llm-budget t3 --once' to avoid storing it.`;
+  return `llm-budget: storing a T3 read token (${TOKEN_SCOPE}, expires in ${ttl}) in the OS keyring, where any process running as you can read it without a prompt. Use 'llm-budget t3 --once' to avoid storing it.`;
 }
 
-function fallbackNote(reason: string): string {
-  return `llm-budget: no usable OS keyring (${reason}); using a one-time 2-minute token instead, nothing stored.`;
+function onceNote(why: string): string {
+  return `llm-budget: ${why}; using a one-time 2-minute token instead, nothing stored.`;
 }
+
+const noKeyring = (reason: string): string => onceNote(`no usable OS keyring (${reason})`);
 
 function usableEntry(load: CacheLoad, now: number): CachedToken | null {
   if (load.kind !== "hit" || load.entry.scope !== TOKEN_SCOPE) return null;
   return Date.parse(load.entry.expiresAt) - now > MIN_REMAINING_MS ? load.entry : null;
 }
 
+/** What the locked part of the cached flow decided. */
+type Refresh =
+  /** Use --once instead, after printing `note`. */
+  | { kind: "once"; note: string }
+  /** Another run stored a usable token: use it. */
+  | { kind: "theirs"; token: string }
+  /** Minted but not stored: use it once, then revoke it. */
+  | { kind: "unsaved"; issued: IssuedSession; note: string }
+  /** Minted and stored. */
+  | { kind: "stored"; issued: IssuedSession };
+
+/**
+ * Under the cache lock: re-read the cache (another run may have refreshed it
+ * while we waited), retire the old entry, mint, and store. Entries are only
+ * removed while they still belong to this run. Without the lock nothing is
+ * minted for the cache.
+ */
+async function refreshUnderLock(
+  t3Bin: string,
+  mode: { cache: TokenCache; ttl: TokenTtl; lock: () => Promise<LockAcquire> },
+  guard: SignalGuard,
+  rejected: string | null,
+): Promise<Refresh> {
+  const { cache, ttl } = mode;
+  const acquired = await mode.lock();
+  if (!acquired.ok) return { kind: "once", note: onceNote(`could not lock the token cache (${acquired.reason})`) };
+  try {
+    const loaded = await cache.load();
+    if (loaded.kind === "unavailable") return { kind: "once", note: noKeyring(loaded.reason) };
+    const usable = usableEntry(loaded, Date.now());
+    if (usable && usable.sessionId !== rejected) return { kind: "theirs", token: usable.token };
+    if (loaded.kind === "hit") {
+      // Expired, too close to expiry, or rejected: revoke it while it is still valid, then drop it.
+      if (Date.parse(loaded.entry.expiresAt) > Date.now()) await revokeSession(t3Bin, loaded.entry.sessionId);
+      await cache.removeIfOwner(loaded.entry.sessionId);
+    }
+    // Check the keyring takes a write before minting a long-lived token for it.
+    const probe = await cache.probeWritable();
+    if (!probe.ok) return { kind: "once", note: noKeyring(probe.reason) };
+    let issued: IssuedSession;
+    try {
+      issued = await guard.issue(ttl.text, CACHED_LABEL);
+    } catch (error) {
+      await cache.removeIfOwner(probe.nonce);
+      throw error;
+    }
+    // A run that took our lock over as stale may have stored a token meanwhile: prefer it.
+    const current = await cache.load();
+    const theirs = usableEntry(current, Date.now());
+    if (theirs && theirs.sessionId !== issued.sessionId && theirs.sessionId !== rejected) {
+      await revokeSession(t3Bin, issued.sessionId);
+      guard.settle();
+      return { kind: "theirs", token: theirs.token };
+    }
+    const entry: CachedToken = {
+      token: issued.token,
+      sessionId: issued.sessionId,
+      expiresAt: issued.expiresAt ?? new Date(Date.now() + ttl.ms).toISOString(),
+      scope: TOKEN_SCOPE,
+    };
+    await guard.checkpoint();
+    const saveFailed = await cache.save(entry);
+    if (saveFailed !== null) {
+      // The caller revokes the session after one use; clear our placeholder (or a half-written entry).
+      await cache.removeIfOwner(probe.nonce, issued.sessionId);
+      return { kind: "unsaved", issued, note: noKeyring(saveFailed) };
+    }
+    guard.settle();
+    return { kind: "stored", issued };
+  } finally {
+    acquired.lock.release();
+  }
+}
+
 /**
  * Default flow: use the keyring's token while it has time left and T3 accepts
- * it; otherwise retire it, mint a token for `ttl`, store it and use that.
- * Cached sessions are never revoked here, not even on a signal.
+ * it; otherwise refresh it under the cache lock and use the new one. Stored
+ * sessions are never revoked here, not even on a signal.
  */
 async function withCachedSession(
   options: T3ClientOptions,
-  cache: TokenCache,
-  ttl: TokenTtl,
+  mode: { cache: TokenCache; ttl: TokenTtl; lock: () => Promise<LockAcquire> },
+  guard: SignalGuard,
   read: ConfigReader,
 ): Promise<JsonValue> {
   const t3Bin = options.t3Bin;
-  const loaded = await cache.load();
+  // Reading needs no lock; only a refresh does.
+  const loaded = await mode.cache.load();
   if (loaded.kind === "unavailable") {
-    options.notify(fallbackNote(loaded.reason));
-    return await withOnceSession(t3Bin, read);
+    options.notify(noKeyring(loaded.reason));
+    return await withOnceSession(t3Bin, guard, read);
   }
   const usable = usableEntry(loaded, Date.now());
+  let rejected: string | null = null;
   if (usable) {
     try {
       return await read(usable.token);
     } catch (error) {
       if (!(error instanceof Error && isAuthRejection(error))) throw error;
+      rejected = usable.sessionId;
     }
   }
-  if (loaded.kind === "hit") {
-    // Expired, too close to expiry, or rejected: revoke it while it is still valid, then drop it.
-    if (Date.parse(loaded.entry.expiresAt) > Date.now()) await revokeSession(t3Bin, loaded.entry.sessionId);
-    await cache.remove();
+  const refresh = await refreshUnderLock(t3Bin, mode, guard, rejected);
+  switch (refresh.kind) {
+    case "once":
+      options.notify(refresh.note);
+      return await withOnceSession(t3Bin, guard, read);
+    case "theirs":
+      return await read(refresh.token);
+    case "unsaved":
+      options.notify(refresh.note);
+      return await usingRevokedSession(t3Bin, guard, refresh.issued, read);
+    case "stored":
+      break;
   }
-  // Check the keyring takes a write before minting a long-lived token for it.
-  const unwritable = await cache.probeWritable();
-  if (unwritable !== null) {
-    options.notify(fallbackNote(unwritable));
-    return await withOnceSession(t3Bin, read);
-  }
-  let issued: IssuedSession;
-  try {
-    issued = await issueSession(t3Bin, ttl.text, CACHED_LABEL);
-  } catch (error) {
-    await cache.remove();
-    throw error;
-  }
-  // Until it is stored, a signal revokes the new session like a --once one.
-  const stopSignalRevoke = revokeOnSignal(t3Bin, issued.sessionId);
-  const entry: CachedToken = {
-    token: issued.token,
-    sessionId: issued.sessionId,
-    expiresAt: issued.expiresAt ?? new Date(Date.now() + ttl.ms).toISOString(),
-    scope: TOKEN_SCOPE,
-  };
-  const saveFailed = await cache.save(entry);
-  stopSignalRevoke();
-  if (saveFailed !== null) {
-    await cache.remove();
-    options.notify(fallbackNote(saveFailed));
-    return await usingRevokedSession(t3Bin, issued, read);
-  }
-  options.notify(storeWarning(ttl.text));
+  const issued = refresh.issued;
+  options.notify(storeWarning(mode.ttl.text));
   try {
     return await read(issued.token);
   } catch (error) {
     if (error instanceof Error && isAuthRejection(error)) {
-      // A fresh token T3 refuses is useless: do not keep it around.
+      // A fresh token T3 refuses is useless: do not keep it around, but only drop our own entry.
       await revokeSession(t3Bin, issued.sessionId);
-      await cache.remove();
+      await mode.cache.removeIfOwner(issued.sessionId);
     }
     throw error;
   }
@@ -495,51 +621,88 @@ export async function fetchT3ServerConfig(options: T3ClientOptions): Promise<Jso
   const wsUrl = websocketUrl(baseUrl, protocolVersion);
   const read: ConfigReader = (token) => readConfig(baseUrl, wsUrl, token);
   if (mode.kind === "external") return await read(mode.token);
-  if (mode.kind === "once") return await withOnceSession(options.t3Bin, read);
-  if ("unavailable" in mode.cache) {
-    options.notify(fallbackNote(mode.cache.unavailable));
-    return await withOnceSession(options.t3Bin, read);
+  const guard = signalGuard(options.t3Bin);
+  try {
+    if (mode.kind === "once") return await withOnceSession(options.t3Bin, guard, read);
+    const cache = mode.cache;
+    if ("unavailable" in cache) {
+      options.notify(noKeyring(cache.unavailable));
+      return await withOnceSession(options.t3Bin, guard, read);
+    }
+    return await withCachedSession(options, { cache, ttl: mode.ttl, lock: mode.lock }, guard, read);
+  } finally {
+    // After a signal the handler owns the exit; never let the caller print and exit 0 first.
+    await guard.checkpoint();
+    guard.dispose();
   }
-  return await withCachedSession(options, mode.cache, mode.ttl, read);
 }
 
-export type RevokeOutcome = "revoked" | "failed" | "skipped" | "not_needed";
+export type RevokeOutcome = "revoked" | "failed" | "not_needed";
 
 export interface ForgetResult {
   /** An entry for this origin was in the keyring. */
   found: boolean;
   revoke: RevokeOutcome;
-  /** Why the revoke was skipped or failed. */
+  /** Why the revoke failed. */
   revokeNote?: string;
-  /** The keyring entry is gone (or there was none). */
+  /** The keyring entry is gone (or there was none). False when it was kept because the revoke failed. */
   deleted: boolean;
 }
 
+async function t3Reachable(url: string): Promise<boolean> {
+  try {
+    await probeProtocolVersion(new URL(url));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * `--forget`: revoke the cached session if T3 is up (best effort), then
- * delete the keyring entry either way.
+ * `--forget`: revoke the cached session, then delete the keyring entry.
+ * `t3 auth session revoke` works on T3's local auth store, so it needs no
+ * running server. If the revoke fails the entry is kept, so the session id
+ * is not lost and a later `--forget` can retry.
  */
-export async function forgetCachedToken(url: string, t3Bin: string, cache: TokenCache): Promise<ForgetResult> {
-  const loaded = await cache.load();
-  if (loaded.kind === "unavailable") {
-    throw new T3Error("keyring_unavailable", `Could not read the OS keyring: ${loaded.reason}.`);
-  }
-  if (loaded.kind === "miss") return { found: false, revoke: "not_needed", deleted: true };
-  let revoke: RevokeOutcome = "not_needed";
-  let revokeNote: string | undefined;
-  if (loaded.kind === "hit" && Date.parse(loaded.entry.expiresAt) > Date.now()) {
-    try {
-      await probeProtocolVersion(new URL(url));
-      revoke = (await revokeSession(t3Bin, loaded.entry.sessionId)) ? "revoked" : "failed";
-      if (revoke === "failed") revokeNote = `\`${t3Bin} auth session revoke\` failed; the session expires at ${loaded.entry.expiresAt}.`;
-    } catch {
-      revoke = "skipped";
-      revokeNote = `T3 is not reachable at ${new URL(url).origin}; the session expires at ${loaded.entry.expiresAt}. Revoke it later with \`t3 auth session revoke ${loaded.entry.sessionId}\`.`;
+export async function forgetCachedToken(
+  url: string,
+  t3Bin: string,
+  cache: TokenCache,
+  lock: () => Promise<LockAcquire>,
+): Promise<ForgetResult> {
+  // Without the lock (another run stuck for 15s) it still goes ahead: it
+  // only deletes an entry it has just revoked.
+  const acquired = await lock();
+  try {
+    const loaded = await cache.load();
+    if (loaded.kind === "unavailable") {
+      throw new T3Error("keyring_unavailable", `Could not read the OS keyring: ${loaded.reason}.`);
     }
+    if (loaded.kind === "miss") return { found: false, revoke: "not_needed", deleted: true };
+    if (loaded.kind !== "hit") {
+      // A placeholder or an unreadable blob: no session to revoke.
+      return { found: true, revoke: "not_needed", deleted: await deleteOrThrow(() => cache.remove()) };
+    }
+    const { sessionId, expiresAt } = loaded.entry;
+    if (Date.parse(expiresAt) <= Date.now()) {
+      return { found: true, revoke: "not_needed", deleted: await deleteOrThrow(() => cache.removeIfOwner(sessionId)) };
+    }
+    if (await revokeSession(t3Bin, sessionId)) {
+      return { found: true, revoke: "revoked", deleted: await deleteOrThrow(() => cache.removeIfOwner(sessionId)) };
+    }
+    const down = (await t3Reachable(url)) ? "" : ` (T3 is not reachable at ${new URL(url).origin} either)`;
+    return {
+      found: true,
+      revoke: "failed",
+      revokeNote: `\`${t3Bin} auth session revoke ${sessionId}\` failed${down}. The keyring entry was kept so a later --forget can retry; the session expires at ${expiresAt}.`,
+      deleted: false,
+    };
+  } finally {
+    if (acquired.ok) acquired.lock.release();
   }
-  const deleted = await cache.remove();
-  if (!deleted) {
-    throw new T3Error("keyring_unavailable", "Could not delete the cached T3 token from the OS keyring.");
-  }
-  return revokeNote === undefined ? { found: true, revoke, deleted } : { found: true, revoke, revokeNote, deleted };
+}
+
+async function deleteOrThrow(remove: () => Promise<boolean>): Promise<boolean> {
+  if (await remove()) return true;
+  throw new T3Error("keyring_unavailable", "Could not delete the cached T3 token from the OS keyring.");
 }

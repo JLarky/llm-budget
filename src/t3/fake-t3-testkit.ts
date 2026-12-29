@@ -193,15 +193,27 @@ function readCallLog(log: string): string[][] {
     });
 }
 
+export interface FakeT3CliOptions {
+  /** Sleep this long inside `auth session issue`, to widen race windows. */
+  issueDelayMs?: number;
+  /** JS run inside the fake before `auth session issue` answers (e.g. to touch the fake keyring). */
+  beforeIssue?: string;
+  /** `auth session issue` fails with exit status 1 (after `beforeIssue`). */
+  issueFails?: boolean;
+  /** `auth session revoke` fails with exit status 1. */
+  revokeFails?: boolean;
+}
+
 /**
  * Writes an executable fake `t3` into `dir` that logs each call. The n-th
  * `auth session issue` mints `tokens[n-1]` (the last one repeats) as session
- * `sess-fake-<n>`, expiring after its --ttl.
+ * `sess-fake-<n>`, expiring after its --ttl. `n` is claimed atomically, so
+ * parallel calls never share a session id.
  */
-export function writeFakeT3Cli(dir: string, tokens: string | string[]): FakeT3Cli {
+export function writeFakeT3Cli(dir: string, tokens: string | string[], options: FakeT3CliOptions = {}): FakeT3Cli {
   const bin = join(dir, "t3.cjs");
   const log = join(dir, "t3-calls.log");
-  const counter = join(dir, "t3-issued.count");
+  const counter = join(dir, "t3-issued");
   const list = Array.isArray(tokens) ? tokens : [tokens];
   const script = `#!${process.execPath}
 const fs = require("node:fs");
@@ -210,14 +222,18 @@ fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
 const command = args.slice(0, 3).join(" ");
 const tokens = ${JSON.stringify(list)};
 if (command === "auth session issue") {
-  const n = (fs.existsSync(${JSON.stringify(counter)}) ? Number(fs.readFileSync(${JSON.stringify(counter)}, "utf8")) : 0) + 1;
-  fs.writeFileSync(${JSON.stringify(counter)}, String(n));
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${options.issueDelayMs ?? 0});
+  ${options.beforeIssue ?? ""}
+  if (${JSON.stringify(options.issueFails === true)}) { process.stderr.write("issue failed\\n"); process.exit(1); }
+  let n = 1;
+  for (;; n++) { try { fs.mkdirSync(${JSON.stringify(counter)} + "-" + n); break; } catch {} }
   const ttl = /^(\\d+)([smhd])$/.exec(args[args.indexOf("--ttl") + 1] || "");
   const unit = { s: 1e3, m: 6e4, h: 3.6e6, d: 8.64e7 };
   const expiresAt = new Date(Date.now() + (ttl ? Number(ttl[1]) * unit[ttl[2]] : 0)).toISOString();
   const token = tokens[Math.min(n, tokens.length) - 1];
   process.stdout.write(JSON.stringify({ sessionId: "sess-fake-" + n, token, expiresAt }));
 } else if (command === "auth session revoke") {
+  if (${JSON.stringify(options.revokeFails === true)}) { process.stderr.write("revoke failed\\n"); process.exit(1); }
   process.stdout.write("Revoked.\\n");
 } else {
   process.exit(2);
@@ -247,13 +263,15 @@ export interface FakeKeyring {
  * Writes an executable fake keyring tool into `dir`, speaking the
  * `secret-tool` or `security` protocol, keeping entries in a JSON file.
  * `unavailable` mimics a Secret Service without a login collection: lookups
- * miss silently, writes fail with a message. The `security` fake refuses a
+ * miss silently, writes fail with a message. `save-fails` (secret-tool only)
+ * takes the first write (the writability probe) and fails every later one,
+ * with stderr that quotes the secret. The `security` fake refuses a
  * secret on argv (`-w <value>`) so a leak fails the test.
  */
 export function writeFakeKeyring(
   dir: string,
   backend: FakeKeyringBackend,
-  state: "ok" | "unavailable" = "ok",
+  state: "ok" | "unavailable" | "save-fails" = "ok",
 ): FakeKeyring {
   const bin = join(dir, `fake-${backend}.cjs`);
   const log = join(dir, "keyring-calls.log");
@@ -281,7 +299,12 @@ if (${JSON.stringify(backend)} === "secret-tool") {
     if (store[key] === undefined) process.exit(1);
     process.stdout.write(store[key]);
   } else if (command === "store") {
-    store[key] = stdin();
+    const secret = stdin();
+    const writes = ${JSON.stringify(join(dir, "keyring-writes"))};
+    let n = 1;
+    for (;; n++) { try { fs.mkdirSync(writes + "-" + n); break; } catch {} }
+    if (${JSON.stringify(state === "save-fails")} && n > 1) { process.stderr.write("secret-tool: cannot store " + secret + "\\n"); process.exit(1); }
+    store[key] = secret;
     save(store);
   } else if (command === "clear") {
     delete store[key];

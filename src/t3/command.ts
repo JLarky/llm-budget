@@ -7,6 +7,7 @@ import {
   type T3ErrorCode,
   type T3TokenMode,
 } from "./client.js";
+import { acquireCacheLock } from "./cache-lock.js";
 import { keyringFromEnv } from "./keyring.js";
 import { DEFAULT_CACHED_TTL, keyringTokenCache, parseTokenTtl, type TokenCache } from "./token-cache.js";
 import { mapServerConfig, type T3ProviderUsage } from "./usage.js";
@@ -28,9 +29,13 @@ cached in the OS keyring (macOS Keychain via \`security\`, Linux Secret
 Service via \`secret-tool\`). When there is none, it has under 5 minutes
 left, or T3 rejects it, a new one is minted with \`t3 auth session issue\`
 (label "llm-budget t3 (cached)", lifetime --ttl) and stored. Storing prints a
-warning on stderr: anyone who can read your keyring can read T3 data until
-the token expires. Without a working keyring it falls back to --once and says
-so on stderr; it never writes the token to a file.
+warning on stderr: until the token expires, any process running as you can
+read it without a prompt (macOS trusts /usr/bin/security for the entry; an
+unlocked Secret Service collection is open to your processes). Without a
+working keyring it falls back to --once and says so on stderr; it never writes
+the token to a file. Parallel runs refresh the token under a lockfile in
+$XDG_RUNTIME_DIR (or the OS tmpdir) and share it; a run that cannot get the
+lock within 15s falls back to --once.
 
 A session is only minted for a loopback URL (localhost, 127.0.0.0/8, ::1);
 other hosts need LLM_BUDGET_T3_TOKEN. List or revoke sessions with
@@ -46,8 +51,10 @@ Options:
                      until it is near expiry.
   --once             Mint a 2-minute token, revoke it afterwards (also on
                      Ctrl-C/SIGTERM); never read or write the keyring.
-  --forget           Revoke the cached session if T3 is up, delete it from
-                     the keyring, and print {"forget": {...}} as JSON.
+  --forget           Revoke the cached session (works while T3 is down), then
+                     delete it from the keyring, and print {"forget": {...}}
+                     as JSON. If the revoke fails the entry is kept, revoke
+                     is "failed", and the exit status is 1.
 
 Environment:
   LLM_BUDGET_T3_URL         Default for --url
@@ -140,8 +147,8 @@ function parseBaseUrl(raw: string): ParsedUrl {
   try {
     url = new URL(raw);
   } catch {
-    // Not a URL, so there is no userinfo part to hide; drop anything before "@" anyway.
-    return { ok: false, shown: raw.replace(/^[^@]*@/, ""), message: "Invalid T3 URL." };
+    // Never echo what failed to parse: it may hold a password in any shape.
+    return { ok: false, shown: "(invalid URL)", message: "Invalid T3 URL." };
   }
   const hadCredentials = url.username !== "" || url.password !== "";
   url.username = "";
@@ -176,9 +183,10 @@ async function forgetCommand(url: string, env: NodeJS.ProcessEnv, t3Bin: string)
     return errorReport(url, "keyring_unavailable", `No OS keyring to forget a token from: ${cache.unavailable}.`);
   }
   try {
-    const forget = await forgetCachedToken(url, t3Bin, cache);
+    const forget = await forgetCachedToken(url, t3Bin, cache, () => acquireCacheLock(env, url));
     const report: T3ForgetReport = { version: 1, source: "t3", url, forget };
-    return { exitCode: 0, output: `${JSON.stringify(report, null, 2)}\n` };
+    // A failed revoke keeps the entry: the job is not done, so exit non-zero.
+    return { exitCode: forget.deleted ? 0 : 1, output: `${JSON.stringify(report, null, 2)}\n` };
   } catch (error) {
     return failureReport(url, error instanceof Error ? error : new Error(String(error)));
   }
@@ -211,7 +219,7 @@ export async function t3Command(
   let mode: T3TokenMode;
   if (externalToken !== undefined) mode = { kind: "external", token: externalToken };
   else if (flags.once) mode = { kind: "once" };
-  else mode = { kind: "cached", cache: cacheFor(env, url), ttl: ttl.ttl };
+  else mode = { kind: "cached", cache: cacheFor(env, url), ttl: ttl.ttl, lock: () => acquireCacheLock(env, url) };
   try {
     const config = await fetchT3ServerConfig({ url, t3Bin, mode, notify });
     const now = new Date();

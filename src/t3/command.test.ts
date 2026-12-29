@@ -291,3 +291,14 @@ test("t3 rejects credentials in --url and does not echo them", { timeout: 30_000
   assert.doesNotMatch(result.stdout + result.stderr, /alice|hunter2/);
   assert.equal(asJsonObject(parseJsonText(result.stdout))?.url, "http://127.0.0.1:1");
 });
+
+test("t3 never echoes a --url that fails to parse", { timeout: 30_000 }, async () => {
+  const home = tempHome("llm-budget-t3-badurl-");
+  for (const raw of ["http://user:hunter@2@bad host", "not a url hunter2", "http://user:hunter@[bad"]) {
+    const result = await runCli(["t3", "--url", raw], home, {}, { timeoutMs: 20_000 });
+    assert.equal(result.code, 1);
+    assert.equal(errorOf(result.stdout).code, "usage");
+    assert.equal(asJsonObject(parseJsonText(result.stdout))?.url, "(invalid URL)");
+    assert.doesNotMatch(result.stdout + result.stderr, /hunter|bad host|user/);
+  }
+});

@@ -393,12 +393,15 @@ service `llm-budget`, account `t3:<origin>`). Later runs reuse it, so they
 skip the `t3` CLI. Each time a token is stored, stderr (never stdout) says so:
 
 ```text
-llm-budget: storing a T3 read token (orchestration:read, expires in 2d) in the OS keyring. Anyone who can read your keyring can read T3 data. Use 'llm-budget t3 --once' to avoid storing it.
+llm-budget: storing a T3 read token (orchestration:read, expires in 2d) in the OS keyring, where any process running as you can read it without a prompt. Use 'llm-budget t3 --once' to avoid storing it.
 ```
 
-The risk: until it expires or is revoked, anyone who can read your keyring
-can read whatever T3's read-only `orchestration:read` scope exposes, not just
-usage limits. A cached token with under 5 minutes left is revoked and replaced.
+The risk: until it expires or is revoked, anyone who can read the entry can
+read whatever T3's read-only `orchestration:read` scope exposes, not just
+usage limits. That is any process running as your user: on macOS the entry's
+access list trusts `/usr/bin/security`, so it is read without a prompt, and on
+Linux any process can read an unlocked Secret Service collection. A cached
+token with under 5 minutes left is revoked and replaced.
 If T3 rejects it, its session is revoked (when still valid), the entry is
 dropped, and one new token is minted; if that is rejected too the command
 fails with `t3_auth_failed`. When no keyring works (`secret-tool` missing, no
@@ -406,13 +409,26 @@ D-Bus session or Secret Service, a locked or denied keyring) it falls back to
 `--once` and prints a one-line note on stderr. It never writes the token to a
 file.
 
+Parallel runs share one token. Refreshing it (read the keyring, mint, store)
+happens under a lock: an `O_EXCL` lockfile (mode 0600, holding only a pid and
+a nonce) under `$XDG_RUNTIME_DIR`, else the OS tmpdir, one per T3 origin.
+Other runs wait for it (up to 15 seconds), then reuse the token it stored. A
+lock whose process is gone is taken over; if the lock cannot be had in time
+the run falls back to `--once` with a note on stderr and stores nothing. A run
+only ever deletes a keyring entry that is still its own, and a session minted
+but not yet stored is revoked if the run gets SIGINT, SIGTERM or SIGHUP.
+
 - `--once`: mint a 2-minute session, use it, and revoke it, also when
   interrupted with Ctrl-C or SIGTERM. The keyring is not read or written and
   nothing is printed on stderr. Use it where a stored token is not wanted.
-- `--forget`: revoke the cached session (best effort), delete the keyring
-  entry, and print `{"version":1,"source":"t3","url":...,"forget":{"found":true,"revoke":"revoked","deleted":true}}`.
-  When T3 is down the entry is still deleted and `revoke` is `"skipped"`,
-  with a `revokeNote` naming the session id to revoke later.
+- `--forget`: revoke the cached session, delete the keyring entry, and print
+  `{"version":1,"source":"t3","url":...,"forget":{"found":true,"revoke":"revoked","deleted":true}}`.
+  `t3 auth session revoke` works on T3's local auth store, so this also works
+  while the T3 server is down. If the revoke fails, the entry is kept (so the
+  session id is not lost and `--forget` can be retried), `revoke` is
+  `"failed"`, `deleted` is `false`, a `revokeNote` says why, and the exit
+  status is 1. An expired or unreadable entry is just deleted (`revoke`:
+  `"not_needed"`).
 - `--ttl <dur>`: lifetime of a newly cached token, `<n>m`, `<n>h` or `<n>d`
   between `10m` and `30d` (default `2d`). A token already cached keeps its own
   expiry; run `--forget` first to replace it sooner.

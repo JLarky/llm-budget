@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -7,6 +8,7 @@ import test from "node:test";
 import { asJsonObject, parseJsonText, type JsonObject } from "../json-value.js";
 import { runCli, spawnCli, type CliResult } from "../llm/cli-testkit.js";
 import { tempHome } from "../test-home.js";
+import { lockPath } from "./cache-lock.js";
 import {
   startFakeT3Server,
   writeFakeKeyring,
@@ -14,6 +16,7 @@ import {
   type FakeKeyring,
   type FakeKeyringBackend,
   type FakeT3Cli,
+  type FakeT3CliOptions,
   type FakeT3Server,
   type FakeWsMode,
 } from "./fake-t3-testkit.js";
@@ -25,8 +28,8 @@ const ALL_TOKENS = [TOKEN_A, TOKEN_B, STALE_TOKEN];
 const DAY_MS = 86_400_000;
 
 const WARNING_2D =
-  "llm-budget: storing a T3 read token (orchestration:read, expires in 2d) in the OS keyring. " +
-  "Anyone who can read your keyring can read T3 data. Use 'llm-budget t3 --once' to avoid storing it.\n";
+  "llm-budget: storing a T3 read token (orchestration:read, expires in 2d) in the OS keyring, " +
+  "where any process running as you can read it without a prompt. Use 'llm-budget t3 --once' to avoid storing it.\n";
 
 interface Rig {
   home: string;
@@ -38,39 +41,48 @@ interface Rig {
   run: (args: string[], env?: NodeJS.ProcessEnv) => Promise<CliResult>;
 }
 
+interface RigOptions {
+  backend?: FakeKeyringBackend;
+  mode?: FakeWsMode;
+  keyringState?: "ok" | "save-fails";
+  /** Build the fake `t3` options once the keyring exists (to script it from `beforeIssue`). */
+  cliOptions?: (keyring: FakeKeyring, origin: string) => FakeT3CliOptions;
+}
+
 /** A fake T3 server accepting `accepted`, a fake `t3` minting `minted` in order, and a fake keyring. */
-async function rig(
-  prefix: string,
-  accepted: string[],
-  minted: string[],
-  backend: FakeKeyringBackend = "secret-tool",
-  mode: FakeWsMode = "reply",
-): Promise<Rig> {
+async function rig(prefix: string, accepted: string[], minted: string[], options: RigOptions = {}): Promise<Rig> {
   const home = tempHome(prefix);
-  const cli = writeFakeT3Cli(home, minted);
-  const keyring = writeFakeKeyring(home, backend);
-  const server = await startFakeT3Server({ token: accepted, mode, config: { providers: [] } });
+  const server = await startFakeT3Server({ token: accepted, mode: options.mode ?? "reply", config: { providers: [] } });
+  const keyring = writeFakeKeyring(home, options.backend ?? "secret-tool", options.keyringState ?? "ok");
+  const cli = writeFakeT3Cli(home, minted, options.cliOptions?.(keyring, server.url));
   const run = (args: string[], env: NodeJS.ProcessEnv = {}): Promise<CliResult> =>
-    runCli(["t3", "--url", server.url, ...args], home, {
-      LLM_BUDGET_T3_BIN: cli.bin,
-      LLM_BUDGET_T3_TOKEN: "",
-      ...keyring.env,
-      ...env,
-    }, { timeoutMs: 20_000 });
+    runCli(["t3", "--url", server.url, ...args], home, rigEnv(home, cli, keyring, env), { timeoutMs: 40_000 });
   return { home, cli, keyring, server, origin: server.url, run };
 }
 
+/** The CLI env for a rig; the cache lock lives in `home` (via XDG_RUNTIME_DIR), not the shared tmpdir. */
+function rigEnv(home: string, cli: FakeT3Cli, keyring: FakeKeyring, env: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  return { LLM_BUDGET_T3_BIN: cli.bin, LLM_BUDGET_T3_TOKEN: "", XDG_RUNTIME_DIR: home, ...keyring.env, ...env };
+}
+
+function entryBlob(token: string, sessionId: string, expiresInMs: number): string {
+  return JSON.stringify({
+    version: 1,
+    token,
+    sessionId,
+    expiresAt: new Date(Date.now() + expiresInMs).toISOString(),
+    scope: "orchestration:read",
+  });
+}
+
 function seedEntry(r: Rig, token: string, sessionId: string, expiresInMs: number): void {
-  r.keyring.seed(
-    r.origin,
-    JSON.stringify({
-      version: 1,
-      token,
-      sessionId,
-      expiresAt: new Date(Date.now() + expiresInMs).toISOString(),
-      scope: "orchestration:read",
-    }),
-  );
+  r.keyring.seed(r.origin, entryBlob(token, sessionId, expiresInMs));
+}
+
+/** JS for the fake `t3` (`beforeIssue`) that stores `blob` in the fake keyring, as a parallel run would. */
+function storeFromFake(keyring: FakeKeyring, key: string, blob: string): string {
+  const path = JSON.stringify(keyring.storePath);
+  return `{ const p = ${path}; const s = fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, "utf8")) : {}; s[${JSON.stringify(key)}] = ${JSON.stringify(blob)}; fs.writeFileSync(p, JSON.stringify(s)); }`;
 }
 
 function storedEntry(r: Rig): JsonObject | null {
@@ -225,34 +237,53 @@ test("t3 --forget revokes and deletes the cached token when T3 is up", { timeout
   }
 });
 
-test("t3 --forget deletes locally and skips the revoke when T3 is down", { timeout: 60_000 }, async () => {
-  const home = tempHome("llm-budget-t3-forget-down-");
-  const cli = writeFakeT3Cli(home, TOKEN_A);
+/** A keyring holding a valid cached entry for a URL where nothing listens. */
+async function downRig(prefix: string, cliOptions: FakeT3CliOptions = {}): Promise<{ home: string; url: string; cli: FakeT3Cli; keyring: FakeKeyring }> {
+  const home = tempHome(prefix);
+  const cli = writeFakeT3Cli(home, TOKEN_A, cliOptions);
   const keyring = writeFakeKeyring(home, "secret-tool");
   const url = await closedPortUrl();
-  keyring.seed(
-    url,
-    JSON.stringify({
-      version: 1,
-      token: TOKEN_A,
-      sessionId: "sess-cached",
-      expiresAt: new Date(Date.now() + DAY_MS).toISOString(),
-      scope: "orchestration:read",
-    }),
-  );
-  const result = await runCli(["t3", "--forget", "--url", url], home, {
-    LLM_BUDGET_T3_BIN: cli.bin,
-    ...keyring.env,
-  }, { timeoutMs: 20_000 });
+  keyring.seed(url, entryBlob(TOKEN_A, "sess-cached", DAY_MS));
+  return { home, url, cli, keyring };
+}
+
+test("t3 --forget revokes through the local t3 CLI even when the server is down", { timeout: 60_000 }, async () => {
+  const { home, url, cli, keyring } = await downRig("llm-budget-t3-forget-down-");
+  const result = await runCli(["t3", "--forget", "--url", url], home, rigEnv(home, cli, keyring), { timeoutMs: 20_000 });
   assert.equal(result.code, 0, result.stdout);
-  const forget = asJsonObject(docOf(result).forget);
-  assert.equal(forget?.found, true);
-  assert.equal(forget?.revoke, "skipped");
-  assert.equal(forget?.deleted, true);
-  assert.match(String(forget?.revokeNote), /not reachable.*t3 auth session revoke sess-cached/);
-  assert.deepEqual(cli.calls(), [], "no revoke attempted");
+  assert.deepEqual(docOf(result).forget, { found: true, revoke: "revoked", deleted: true });
+  assert.deepEqual(cli.calls(), [["auth", "session", "revoke", "sess-cached"]]);
   assert.equal(keyring.get(url), undefined);
   assert.ok(!(result.stdout + result.stderr).includes(TOKEN_A));
+});
+
+test("t3 --forget keeps the entry and reports revoke failed when the revoke fails", { timeout: 60_000 }, async () => {
+  const { home, url, cli, keyring } = await downRig("llm-budget-t3-forget-fail-", { revokeFails: true });
+  const result = await runCli(["t3", "--forget", "--url", url], home, rigEnv(home, cli, keyring), { timeoutMs: 20_000 });
+  assert.equal(result.code, 1, result.stdout);
+  const forget = asJsonObject(docOf(result).forget);
+  assert.equal(forget?.found, true);
+  assert.equal(forget?.revoke, "failed");
+  assert.equal(forget?.deleted, false);
+  assert.match(String(forget?.revokeNote), /auth session revoke sess-cached` failed \(T3 is not reachable .*\)\. The keyring entry was kept/);
+  assert.deepEqual(cli.calls(), [["auth", "session", "revoke", "sess-cached"]]);
+  assert.equal(asJsonObject(parseJsonText(keyring.get(url) ?? "null"))?.sessionId, "sess-cached", "entry kept for a retry");
+  assert.ok(!(result.stdout + result.stderr).includes(TOKEN_A));
+});
+
+test("t3 --forget reports keyring_unavailable when the lookup fails", { timeout: 60_000 }, async () => {
+  const home = tempHome("llm-budget-t3-forget-lookup-");
+  const cli = writeFakeT3Cli(home, TOKEN_A);
+  // The `security` fake in this state fails every call (no login keychain).
+  const keyring = writeFakeKeyring(home, "security", "unavailable");
+  const url = await closedPortUrl();
+  const result = await runCli(["t3", "--forget", "--url", url], home, rigEnv(home, cli, keyring), { timeoutMs: 20_000 });
+  assert.equal(result.code, 1, result.stdout);
+  const error = asJsonObject(docOf(result).error);
+  assert.equal(error?.code, "keyring_unavailable");
+  assert.match(String(error?.message), /Could not read the OS keyring: .*User interaction is not allowed/);
+  assert.deepEqual(cli.calls(), [], "nothing to revoke without an entry");
+  assert.ok(!existsSync(lockPath({ XDG_RUNTIME_DIR: home }, url)), "lock released");
 });
 
 test("t3 falls back to --once with a note when the keyring is unavailable", { timeout: 60_000 }, async () => {
@@ -328,13 +359,11 @@ test("t3 validates --ttl and passes it to the mint and the warning", { timeout: 
 });
 
 test("t3 does not revoke the cached session on SIGTERM", { timeout: 60_000 }, async () => {
-  const r = await rig("llm-budget-t3-cache-sigterm-", [TOKEN_A], [TOKEN_A], "secret-tool", "silent");
+  const r = await rig("llm-budget-t3-cache-sigterm-", [TOKEN_A], [TOKEN_A], { mode: "silent" });
   try {
-    const { child, result } = spawnCli(["t3", "--url", r.server.url], r.home, {
-      LLM_BUDGET_T3_BIN: r.cli.bin,
-      LLM_BUDGET_T3_TOKEN: "",
-      ...r.keyring.env,
-    }, { timeoutMs: 20_000 });
+    const { child, result } = spawnCli(["t3", "--url", r.server.url], r.home, rigEnv(r.home, r.cli, r.keyring), {
+      timeoutMs: 20_000,
+    });
     const deadline = Date.now() + 5_000;
     while (r.server.upgrades() === 0 && Date.now() < deadline) await new Promise((done) => setTimeout(done, 25));
     assert.equal(r.server.upgrades(), 1, "the CLI reached the WebSocket");
@@ -350,7 +379,7 @@ test("t3 does not revoke the cached session on SIGTERM", { timeout: 60_000 }, as
 });
 
 test("t3 caches through macOS `security` without the token on argv", { timeout: 60_000 }, async () => {
-  const r = await rig("llm-budget-t3-security-", [TOKEN_A], [TOKEN_A], "security");
+  const r = await rig("llm-budget-t3-security-", [TOKEN_A], [TOKEN_A], { backend: "security" });
   try {
     const first = await r.run([]);
     assert.equal(first.code, 0, first.stdout + first.stderr);
@@ -387,6 +416,168 @@ test("LLM_BUDGET_T3_TOKEN wins over the cache and non-loopback URLs never touch 
     assert.deepEqual(r.cli.calls(), []);
     assert.deepEqual(r.keyring.calls(), []);
     assertNoLeak(r, external, remote);
+  } finally {
+    await r.server.close();
+  }
+});
+
+test("t3 parallel first runs mint one cached token between them", { timeout: 90_000 }, async () => {
+  const minted = ["fake-par-token-1", "fake-par-token-2", "fake-par-token-3", "fake-par-token-4"];
+  // A slow mint widens the window in which, without a lock, every run would mint.
+  const r = await rig("llm-budget-t3-parallel-", minted, minted, { cliOptions: () => ({ issueDelayMs: 400 }) });
+  try {
+    const results = await Promise.all([r.run([]), r.run([]), r.run([]), r.run([])]);
+    for (const result of results) {
+      assert.equal(result.code, 0, result.stdout + result.stderr);
+      assert.deepEqual(docOf(result).providers, []);
+    }
+    const calls = r.cli.calls();
+    assert.equal(issued(calls).length, 1, "exactly one mint");
+    assert.equal(results.filter((result) => result.stderr === WARNING_2D).length, 1, "exactly one warning");
+    assert.equal(results.filter((result) => result.stderr === "").length, 3, "the others say nothing");
+    const entry = storedEntry(r);
+    assert.equal(entry?.sessionId, "sess-fake-1");
+    // Every minted session is either the stored one or revoked.
+    const mintedIds = issued(calls).map((_, i) => `sess-fake-${i + 1}`);
+    for (const id of mintedIds) assert.ok(id === entry?.sessionId || revoked(calls).includes(id), `${id} leaked`);
+    assert.ok(!existsSync(lockPath({ XDG_RUNTIME_DIR: r.home }, r.origin)), "lock released");
+    for (const result of results) for (const token of minted) assert.ok(!(result.stdout + result.stderr).includes(token));
+  } finally {
+    await r.server.close();
+  }
+});
+
+test("t3 waits out a held cache lock, then falls back to --once without minting for the cache", { timeout: 90_000 }, async () => {
+  const r = await rig("llm-budget-t3-lock-held-", [TOKEN_A], [TOKEN_A]);
+  try {
+    // A live holder: this test process.
+    const path = lockPath({ XDG_RUNTIME_DIR: r.home }, r.origin);
+    writeFileSync(path, JSON.stringify({ pid: process.pid, nonce: "held-by-test" }), { mode: 0o600 });
+    const result = await r.run([]);
+    assert.equal(result.code, 0, result.stdout + result.stderr);
+    assert.ok(result.elapsedMs >= 14_000, `waited ${result.elapsedMs}ms`);
+    assert.match(
+      result.stderr,
+      /^llm-budget: could not lock the token cache \(another llm-budget run held the token cache lock for 15s\); using a one-time 2-minute token instead, nothing stored\.\n$/,
+    );
+    assert.deepEqual(r.cli.calls().map((c) => c.slice(0, 7)), [
+      ["auth", "session", "issue", "--scope", "orchestration:read", "--ttl", "2m"],
+      ["auth", "session", "revoke", "sess-fake-1"],
+    ]);
+    assert.equal(r.keyring.get(r.origin), undefined, "nothing stored without the lock");
+    assert.equal(JSON.parse(readFileSync(path, "utf8")).nonce, "held-by-test", "someone else's lock is left alone");
+    assertNoLeak(r, result);
+  } finally {
+    await r.server.close();
+  }
+});
+
+test("t3 takes over a cache lock whose owner is gone", { timeout: 60_000 }, async () => {
+  const r = await rig("llm-budget-t3-lock-stale-", [TOKEN_A], [TOKEN_A]);
+  try {
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+    const path = lockPath({ XDG_RUNTIME_DIR: r.home }, r.origin);
+    writeFileSync(path, JSON.stringify({ pid: dead, nonce: "stale" }), { mode: 0o600 });
+    const result = await r.run([]);
+    assert.equal(result.code, 0, result.stdout + result.stderr);
+    assert.equal(result.stderr, WARNING_2D);
+    assert.ok(result.elapsedMs < 10_000, `took ${result.elapsedMs}ms`);
+    assert.equal(storedEntry(r)?.token, TOKEN_A);
+    assert.ok(!existsSync(path), "lock released");
+    assertNoLeak(r, result);
+  } finally {
+    await r.server.close();
+  }
+});
+
+test("t3 never removes another run's entry when its own mint fails", { timeout: 60_000 }, async () => {
+  const theirs = entryBlob(TOKEN_B, "sess-theirs", DAY_MS);
+  const r = await rig("llm-budget-t3-own-entry-", [TOKEN_A, TOKEN_B], [TOKEN_A], {
+    // While our mint runs, another writer stores its entry; then our mint fails.
+    cliOptions: (keyring, origin) => ({ issueFails: true, beforeIssue: storeFromFake(keyring, `llm-budget|t3:${origin}`, theirs) }),
+  });
+  try {
+    const result = await r.run([]);
+    assert.equal(result.code, 1);
+    assert.equal(asJsonObject(docOf(result).error)?.code, "t3_auth_failed");
+    assert.equal(storedEntry(r)?.sessionId, "sess-theirs", "the other entry survives");
+    assertNoLeak(r, result);
+  } finally {
+    await r.server.close();
+  }
+});
+
+test("t3 revokes its fresh session and uses another run's token stored meanwhile", { timeout: 60_000 }, async () => {
+  const theirs = entryBlob(TOKEN_B, "sess-theirs", DAY_MS);
+  const r = await rig("llm-budget-t3-reread-", [TOKEN_A, TOKEN_B], [TOKEN_A], {
+    cliOptions: (keyring, origin) => ({ beforeIssue: storeFromFake(keyring, `llm-budget|t3:${origin}`, theirs) }),
+  });
+  try {
+    const result = await r.run([]);
+    assert.equal(result.code, 0, result.stdout + result.stderr);
+    assert.equal(result.stderr, "", "nothing of ours stored, so no warning");
+    assert.deepEqual(revoked(r.cli.calls()), ["sess-fake-1"]);
+    assert.equal(storedEntry(r)?.sessionId, "sess-theirs");
+    assertNoLeak(r, result);
+  } finally {
+    await r.server.close();
+  }
+});
+
+test("t3 revokes the minted session when storing it fails, and leaks nothing", { timeout: 60_000 }, async () => {
+  const r = await rig("llm-budget-t3-save-fails-", [TOKEN_A], [TOKEN_A], { keyringState: "save-fails" });
+  try {
+    const result = await r.run([]);
+    assert.equal(result.code, 0, result.stdout + result.stderr);
+    const lines = result.stderr.split("\n").filter((line) => line !== "");
+    assert.equal(lines.length, 1, result.stderr);
+    // The fake's stderr quotes the secret: the note must not.
+    assert.match(lines[0] ?? "", /^llm-budget: no usable OS keyring \(\S*fake-secret-tool\.cjs store failed: secret-tool: cannot store \[redacted\]\); using a one-time/);
+    assert.ok(!(lines[0] ?? "").includes("sess-fake-1"), "the stored blob is redacted from the note");
+    assert.deepEqual(revoked(r.cli.calls()), ["sess-fake-1"], "the 2d session is revoked after one use");
+    assert.equal(r.keyring.get(r.origin), undefined, "the placeholder is cleared");
+    assertNoLeak(r, result);
+  } finally {
+    await r.server.close();
+  }
+});
+
+test("t3 replaces an invalid stored blob", { timeout: 60_000 }, async () => {
+  const r = await rig("llm-budget-t3-invalid-", [TOKEN_A], [TOKEN_A]);
+  try {
+    r.keyring.seed(r.origin, "not json at all");
+    const result = await r.run([]);
+    assert.equal(result.code, 0, result.stdout + result.stderr);
+    assert.equal(result.stderr, WARNING_2D);
+    assert.deepEqual(revoked(r.cli.calls()), [], "no session id to revoke");
+    assert.equal(storedEntry(r)?.token, TOKEN_A);
+
+    r.keyring.seed(r.origin, JSON.stringify({ version: 1, token: "has space", sessionId: "x", expiresAt: "soon", scope: "s" }));
+    const forget = await r.run(["--forget"]);
+    assert.deepEqual(docOf(forget).forget, { found: true, revoke: "not_needed", deleted: true });
+    assert.equal(r.keyring.get(r.origin), undefined);
+    assertNoLeak(r, result, forget);
+  } finally {
+    await r.server.close();
+  }
+});
+
+test("t3 revokes a cached-mode session when SIGTERM arrives mid-mint", { timeout: 60_000 }, async () => {
+  const r = await rig("llm-budget-t3-mint-sigterm-", [TOKEN_A], [TOKEN_A], { cliOptions: () => ({ issueDelayMs: 1_000 }) });
+  try {
+    const { child, result } = spawnCli(["t3", "--url", r.server.url], r.home, rigEnv(r.home, r.cli, r.keyring), {
+      timeoutMs: 20_000,
+    });
+    const deadline = Date.now() + 10_000;
+    while (issued(r.cli.calls()).length === 0 && Date.now() < deadline) await new Promise((done) => setTimeout(done, 25));
+    assert.equal(issued(r.cli.calls()).length, 1, "the mint started");
+    child.kill("SIGTERM");
+    const done = await result;
+    assert.equal(done.code, 143);
+    assert.deepEqual(revoked(r.cli.calls()), ["sess-fake-1"], "the in-flight session is revoked once it has an id");
+    assert.notEqual(storedEntry(r)?.token, TOKEN_A, "and never stored");
+    assert.ok(!existsSync(lockPath({ XDG_RUNTIME_DIR: r.home }, r.origin)), "lock released on the signal");
+    assertNoLeak(r, done);
   } finally {
     await r.server.close();
   }

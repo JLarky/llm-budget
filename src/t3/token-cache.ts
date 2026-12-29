@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import * as v from "valibot";
 import { parseJsonText } from "../json-value.js";
 import type { Keyring } from "./keyring.js";
@@ -19,15 +20,26 @@ export type CacheLoad =
   | { kind: "hit"; entry: CachedToken }
   /** Something is stored but it is not a usable token blob. */
   | { kind: "invalid" }
+  /** The placeholder `probeWritable` wrote, tagged with that call's nonce. */
+  | { kind: "pending"; nonce: string }
   | { kind: "miss" }
   | { kind: "unavailable"; reason: string };
 
+export type ProbeResult = { ok: true; nonce: string } | { ok: false; reason: string };
+
 export interface TokenCache {
   load: () => Promise<CacheLoad>;
-  /** Null when the keyring accepts a write, else why not. Writes a placeholder. */
-  probeWritable: () => Promise<string | null>;
+  /** Check the keyring accepts a write by storing a placeholder tagged with a fresh nonce. */
+  probeWritable: () => Promise<ProbeResult>;
   save: (entry: CachedToken) => Promise<string | null>;
+  /** Delete whatever is stored. Only for `--forget`. */
   remove: () => Promise<boolean>;
+  /**
+   * Delete the entry only if it is still one of `owners`: a token blob with
+   * that session id, or a placeholder with that nonce. Another run's entry is
+   * left alone. True when no entry of theirs is left.
+   */
+  removeIfOwner: (...owners: string[]) => Promise<boolean>;
 }
 
 const BLOB_VERSION = 1;
@@ -46,6 +58,17 @@ export function keyringAccount(origin: string): string {
   return `t3:${origin}`;
 }
 
+const PendingSchema = v.object({ version: v.literal(BLOB_VERSION), pending: v.pipe(v.string(), v.minLength(1)) });
+
+function parsePending(secret: string): string | null {
+  try {
+    const parsed = v.safeParse(PendingSchema, parseJsonText(secret));
+    return parsed.success ? parsed.output.pending : null;
+  } catch {
+    return null;
+  }
+}
+
 function parseBlob(secret: string): CachedToken | null {
   try {
     const parsed = v.safeParse(CachedTokenSchema, parseJsonText(secret));
@@ -59,18 +82,34 @@ function parseBlob(secret: string): CachedToken | null {
 
 export function keyringTokenCache(keyring: Keyring, origin: string): TokenCache {
   const account = keyringAccount(origin);
-  const label = `llm-budget T3 read token (${origin})`;
+  // One word, so `security -i` needs no quoting (see keyring.ts).
+  const label = `llm-budget:t3-read-token:${origin}`;
+  const load = async (): Promise<CacheLoad> => {
+    const read = await keyring.read(account);
+    if (read.kind === "unavailable") return { kind: "unavailable", reason: read.reason };
+    if (read.kind === "missing") return { kind: "miss" };
+    const entry = parseBlob(read.secret);
+    if (entry) return { kind: "hit", entry };
+    const nonce = parsePending(read.secret);
+    return nonce === null ? { kind: "invalid" } : { kind: "pending", nonce };
+  };
   return {
-    load: async () => {
-      const read = await keyring.read(account);
-      if (read.kind === "unavailable") return { kind: "unavailable", reason: read.reason };
-      if (read.kind === "missing") return { kind: "miss" };
-      const entry = parseBlob(read.secret);
-      return entry ? { kind: "hit", entry } : { kind: "invalid" };
+    load,
+    probeWritable: async () => {
+      const nonce = `pending-${randomBytes(12).toString("hex")}`;
+      const failed = await keyring.write(account, label, JSON.stringify({ version: BLOB_VERSION, pending: nonce }));
+      return failed === null ? { ok: true, nonce } : { ok: false, reason: failed };
     },
-    probeWritable: () => keyring.write(account, label, JSON.stringify({ version: BLOB_VERSION, pending: true })),
     save: (entry) => keyring.write(account, label, JSON.stringify({ version: BLOB_VERSION, ...entry })),
     remove: () => keyring.remove(account),
+    removeIfOwner: async (...owners) => {
+      const current = await load();
+      const owned =
+        (current.kind === "hit" && owners.includes(current.entry.sessionId)) ||
+        (current.kind === "pending" && owners.includes(current.nonce));
+      if (!owned) return current.kind !== "unavailable";
+      return await keyring.remove(account);
+    },
   };
 }
 

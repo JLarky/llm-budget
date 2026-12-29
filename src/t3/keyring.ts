@@ -63,10 +63,18 @@ function runTool(bin: string, args: string[], input: string): Promise<ToolRun> {
   });
 }
 
-/** First line of the tool's stderr, short: enough to say why without dumping output. */
-function toolReason(bin: string, action: string, run: ToolRun): string {
-  const line = run.stderr.split("\n").find((part) => part.trim() !== "")?.trim().slice(0, 200);
+/** Long hex runs (a hex-encoded secret, a token) never reach a note. */
+const LONG_HEX = /[0-9a-f]{32,}/gi;
+
+/**
+ * First line of the tool's stderr, short: enough to say why without dumping
+ * output. `secret` (if given) and long hex runs are redacted; with
+ * `quoteStderr` false only the exit status is used.
+ */
+function toolReason(bin: string, action: string, run: ToolRun, secret = "", quoteStderr = true): string {
   if (run.code === null) return `${bin} ${action} timed out (is the keyring locked?)`;
+  const first = quoteStderr ? run.stderr.split("\n").find((part) => part.trim() !== "")?.trim() : undefined;
+  const line = (secret === "" ? first : first?.split(secret).join("[redacted]"))?.replace(LONG_HEX, "[redacted]").slice(0, 200);
   return line ? `${bin} ${action} failed: ${line}` : `${bin} ${action} exited with status ${run.code}`;
 }
 
@@ -97,7 +105,7 @@ function secretToolKeyring(bin: string): Keyring {
       // secret-tool reads the secret from stdin when stdin is not a terminal.
       const outcome = await tryRun(bin, ["store", `--label=${label}`, ...attributes(account)], secret);
       if (!outcome.ran) return outcome.reason;
-      return outcome.run.code === 0 ? null : toolReason(bin, "store", outcome.run);
+      return outcome.run.code === 0 ? null : toolReason(bin, "store", outcome.run, secret);
     },
     remove: async (account) => {
       const outcome = await tryRun(bin, ["clear", ...attributes(account)]);
@@ -107,12 +115,16 @@ function secretToolKeyring(bin: string): Keyring {
 }
 
 /**
- * One word for `security -i`'s line parser. Words are kept free of
- * whitespace and quotes instead of relying on its quoting rules.
+ * True for one word for `security -i`'s line parser: words are kept free of
+ * whitespace, quotes and backslashes instead of relying on its quoting rules.
+ * Anything else is refused, not rewritten, so the entry written is the entry
+ * read and removed.
  */
-function bareWord(text: string): string {
-  return text.replace(/[\s"'\\]+/g, "_");
+function isBareWord(text: string): boolean {
+  return text !== "" && !/[\s"'\\]/.test(text);
 }
+
+const NOT_BARE = "the keyring entry name has characters `security -i` cannot take";
 
 /** `find-generic-password -w` prints printable data as-is and anything else as hex. */
 function decodeSecurityPassword(stdout: string): string {
@@ -123,6 +135,7 @@ function decodeSecurityPassword(stdout: string): string {
 
 function securityKeyring(bin: string): Keyring {
   const read = async (account: string): Promise<KeyringRead> => {
+    if (!isBareWord(account)) return { kind: "unavailable", reason: NOT_BARE };
     const outcome = await tryRun(bin, ["find-generic-password", "-s", KEYRING_SERVICE, "-a", account, "-w"]);
     if (!outcome.ran) return { kind: "unavailable", reason: outcome.reason };
     const run = outcome.run;
@@ -137,28 +150,20 @@ function securityKeyring(bin: string): Keyring {
       // `add-generic-password -w <secret>` would put the secret on argv. Its
       // interactive mode reads the same command from stdin instead, and -X
       // takes the data as hex, so the JSON needs no quoting.
+      if (![KEYRING_SERVICE, account, label].every(isBareWord)) return NOT_BARE;
       const hex = Buffer.from(secret, "utf8").toString("hex");
-      const command = [
-        "add-generic-password",
-        "-U",
-        "-s",
-        bareWord(KEYRING_SERVICE),
-        "-a",
-        bareWord(account),
-        "-l",
-        bareWord(label),
-        "-X",
-        hex,
-      ].join(" ");
+      const command = ["add-generic-password", "-U", "-s", KEYRING_SERVICE, "-a", account, "-l", label, "-X", hex].join(" ");
       const outcome = await tryRun(bin, ["-i"], `${command}\n`);
       if (!outcome.ran) return outcome.reason;
-      if (outcome.run.code !== 0) return toolReason(bin, "-i add-generic-password", outcome.run);
+      // Interactive mode may echo the command, hex secret included: quote no stderr.
+      if (outcome.run.code !== 0) return toolReason(bin, "-i add-generic-password", outcome.run, secret, false);
       // Interactive mode may exit 0 after a failed command: read it back to be sure.
       const check = await read(account);
       if (check.kind === "found" && check.secret === secret) return null;
       return check.kind === "unavailable" ? check.reason : `${bin} add-generic-password did not store the entry`;
     },
     remove: async (account) => {
+      if (!isBareWord(account)) return false;
       const outcome = await tryRun(bin, ["delete-generic-password", "-s", KEYRING_SERVICE, "-a", account]);
       return outcome.ran && (outcome.run.code === 0 || outcome.run.code === SECURITY_NOT_FOUND);
     },
