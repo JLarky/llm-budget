@@ -2,10 +2,31 @@ import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
-import { runCli, spawnCli, type CliResult } from "../llm/cli-testkit.js";
+import { runCli as runCliRaw, spawnCli as spawnCliRaw, type CliOptions, type CliResult } from "../llm/cli-testkit.js";
 import { parseJsonText, asJsonObject, asJsonArray } from "../json-value.js";
 import { tempHome } from "../test-home.js";
-import { FAKE_SESSION_ID, startFakeT3Server, writeFakeT3Cli, type FakeWsMode } from "./fake-t3-testkit.js";
+import {
+  FAKE_SESSION_ID,
+  startFakeT3Server,
+  writeFakeKeyring,
+  writeFakeT3Cli,
+  type FakeWsMode,
+} from "./fake-t3-testkit.js";
+
+/**
+ * Never let a test reach the real OS keyring: unless a test passes its own
+ * fake, the keyring tool does not exist (and the default mode falls back to
+ * --once).
+ */
+const NO_KEYRING = { LLM_BUDGET_KEYRING_BIN: "/nonexistent/llm-budget-keyring", LLM_BUDGET_KEYRING_BACKEND: "secret-tool" };
+
+function runCli(args: string[], home: string, env: NodeJS.ProcessEnv = {}, options: CliOptions = {}): Promise<CliResult> {
+  return runCliRaw(args, home, { ...NO_KEYRING, ...env }, options);
+}
+
+function spawnCli(args: string[], home: string, env: NodeJS.ProcessEnv, options: CliOptions): ReturnType<typeof spawnCliRaw> {
+  return spawnCliRaw(args, home, { ...NO_KEYRING, ...env }, options);
+}
 
 /** Answers the two plain-HTTP T3 endpoints the command calls before `/ws`. */
 async function fakeT3(authenticated: boolean): Promise<{ server: Server; url: string }> {
@@ -122,33 +143,42 @@ const CONFIG = parseJsonText(
 interface MintedRun {
   result: CliResult;
   calls: string[][];
+  keyringCalls: string[][];
   upgrades: number;
 }
 
-/** Run `llm-budget t3` against a fake server with a fake `t3` CLI that mints MINTED_TOKEN. */
+/**
+ * Run `llm-budget t3 --once` against a fake server with a fake `t3` CLI that
+ * mints MINTED_TOKEN, and a working fake keyring that must stay untouched.
+ */
 async function runMinted(prefix: string, mode: FakeWsMode): Promise<MintedRun> {
   const home = tempHome(prefix);
   const cli = writeFakeT3Cli(home, MINTED_TOKEN);
+  const keyring = writeFakeKeyring(home, "secret-tool");
   const server = await startFakeT3Server({ token: MINTED_TOKEN, mode, config: CONFIG });
   try {
-    const result = await runCli(["t3", "--url", `${server.url}/some/prefix/`], home, {
+    const result = await runCli(["t3", "--once", "--url", `${server.url}/some/prefix/`], home, {
       LLM_BUDGET_T3_BIN: cli.bin,
       LLM_BUDGET_T3_TOKEN: "",
       LLM_BUDGET_T3_URL: "",
+      ...keyring.env,
     }, { timeoutMs: 20_000 });
-    return { result, calls: cli.calls(), upgrades: server.upgrades() };
+    return { result, calls: cli.calls(), keyringCalls: keyring.calls(), upgrades: server.upgrades() };
   } finally {
     await server.close();
   }
 }
 
-/** The minted token stays out of all output, and the session it belongs to was revoked. */
+/** The minted token stays out of all output, the keyring was not used, and the session was revoked. */
 function assertCleanedUp(run: MintedRun): void {
   assert.equal(run.result.signal, null, "the CLI exited on its own");
   assert.ok(!run.result.stdout.includes(MINTED_TOKEN), "token not in stdout");
-  assert.ok(!run.result.stderr.includes(MINTED_TOKEN), "token not in stderr");
-  assert.deepEqual(run.calls[0]?.slice(0, 5), ["auth", "session", "issue", "--scope", "orchestration:read"]);
+  assert.equal(run.result.stderr, "", "no warning or note with --once");
+  assert.deepEqual(run.calls[0], [
+    "auth", "session", "issue", "--scope", "orchestration:read", "--ttl", "2m", "--label", "llm-budget t3", "--json",
+  ]);
   assert.deepEqual(run.calls.at(-1), ["auth", "session", "revoke", FAKE_SESSION_ID]);
+  assert.deepEqual(run.keyringCalls, [], "--once never touches the keyring");
   assert.equal(run.upgrades, 1);
 }
 
@@ -196,12 +226,12 @@ test("t3 times out when the server never replies, then revokes and exits", { tim
   assert.ok(run.result.elapsedMs < 12_000, `exited after ${run.result.elapsedMs}ms`);
 });
 
-test("t3 revokes the session when interrupted with SIGTERM", { timeout: 30_000 }, async () => {
+test("t3 --once revokes the session when interrupted with SIGTERM", { timeout: 30_000 }, async () => {
   const home = tempHome("llm-budget-t3-sigterm-");
   const cli = writeFakeT3Cli(home, MINTED_TOKEN);
   const server = await startFakeT3Server({ token: MINTED_TOKEN, mode: "silent" });
   try {
-    const { child, result } = spawnCli(["t3", "--url", server.url], home, {
+    const { child, result } = spawnCli(["t3", "--once", "--url", server.url], home, {
       LLM_BUDGET_T3_BIN: cli.bin,
       LLM_BUDGET_T3_TOKEN: "",
     }, { timeoutMs: 20_000 });

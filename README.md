@@ -304,7 +304,7 @@ Every agent supports `install | uninstall | help` under its scope.
 | `llm-budget grok install` | register Grok CLI hooks |
 | `llm-budget grok uninstall` | remove Grok CLI hooks |
 | `llm-budget watchdog [--interval <duration>] [--once]` | stop running Codex sessions on trip |
-| `llm-budget t3 [--url <url>]` | usage limits from the running T3 Code server, as JSON |
+| `llm-budget t3 [--url <url>] [--once \| --forget \| --ttl <dur>]` | usage limits from the running T3 Code server, as JSON |
 
 Claude Code, Codex, Cursor Agent, and Grok CLI share
 `~/.config/llm-budget/config.jsonc`. Cursor Agent and Grok CLI each keep their
@@ -336,6 +336,8 @@ included. No browser needed.
 ```sh
 llm-budget t3                          # default http://localhost:3773
 llm-budget t3 --url http://127.0.0.1:3773
+llm-budget t3 --once                   # one-time token, nothing stored
+llm-budget t3 --forget                 # revoke and delete the cached token
 ```
 
 Only the origin of `--url` is used: a path prefix is ignored (endpoints such as
@@ -376,18 +378,63 @@ rejected.
   Codes: `usage` (bad arguments or URL), `t3_unreachable` (server not
   running), `t3_auth_failed`, `t3_cli_unavailable` (no `t3` CLI to mint a
   session), `t3_token_required` (non-loopback URL without
-  `LLM_BUDGET_T3_TOKEN`), `t3_rpc_failed`, `t3_protocol_error`.
+  `LLM_BUDGET_T3_TOKEN`), `t3_rpc_failed`, `t3_protocol_error`, and
+  `keyring_unavailable` (`--forget` only).
 
-How it works: it mints a 2-minute, read-only (`orchestration:read`) session
-with `t3 auth session issue`, calls T3's `server.getConfig` RPC over `/ws`,
-and revokes the session, also when interrupted with Ctrl-C or SIGTERM. It never
-calls provider APIs itself and never prints the token. A session is only minted
-when the URL's host is loopback (`localhost`, `127.0.0.0/8`, `::1`), so a token
-from the local `t3` CLI is never sent to another host, and authenticated
-requests refuse redirects. `LLM_BUDGET_T3_URL` sets the default URL,
-`LLM_BUDGET_T3_BIN` the `t3` executable, and `LLM_BUDGET_T3_TOKEN` an existing
-bearer token to use instead of minting one (required for a server on another
-host).
+How it works: it calls T3's `server.getConfig` RPC over `/ws` with a
+read-only (`orchestration:read`) T3 session token. It never calls provider
+APIs itself and never prints the token.
+
+**The token is cached in the OS keyring by default.** The first run mints a
+session with `t3 auth session issue --ttl 2d --label "llm-budget t3 (cached)"`
+and stores the token, its session id and expiry in the OS keyring (macOS
+Keychain through `security`, Linux Secret Service through `secret-tool`;
+service `llm-budget`, account `t3:<origin>`). Later runs reuse it, so they
+skip the `t3` CLI. Each time a token is stored, stderr (never stdout) says so:
+
+```text
+llm-budget: storing a T3 read token (orchestration:read, expires in 2d) in the OS keyring. Anyone who can read your keyring can read T3 data. Use 'llm-budget t3 --once' to avoid storing it.
+```
+
+The risk: until it expires or is revoked, anyone who can read your keyring
+can read whatever T3's read-only `orchestration:read` scope exposes, not just
+usage limits. A cached token with under 5 minutes left is revoked and replaced.
+If T3 rejects it, its session is revoked (when still valid), the entry is
+dropped, and one new token is minted; if that is rejected too the command
+fails with `t3_auth_failed`. When no keyring works (`secret-tool` missing, no
+D-Bus session or Secret Service, a locked or denied keyring) it falls back to
+`--once` and prints a one-line note on stderr. It never writes the token to a
+file.
+
+- `--once`: mint a 2-minute session, use it, and revoke it, also when
+  interrupted with Ctrl-C or SIGTERM. The keyring is not read or written and
+  nothing is printed on stderr. Use it where a stored token is not wanted.
+- `--forget`: revoke the cached session (best effort), delete the keyring
+  entry, and print `{"version":1,"source":"t3","url":...,"forget":{"found":true,"revoke":"revoked","deleted":true}}`.
+  When T3 is down the entry is still deleted and `revoke` is `"skipped"`,
+  with a `revokeNote` naming the session id to revoke later.
+- `--ttl <dur>`: lifetime of a newly cached token, `<n>m`, `<n>h` or `<n>d`
+  between `10m` and `30d` (default `2d`). A token already cached keeps its own
+  expiry; run `--forget` first to replace it sooner.
+- See or revoke sessions by hand with `t3 auth session list` (it never shows
+  tokens; cached ones carry the label `llm-budget t3 (cached)`) and
+  `t3 auth session revoke <session-id>`.
+
+A session is only minted (and only cached) when the URL's host is loopback
+(`localhost`, `127.0.0.0/8`, `::1`), so a token from the local `t3` CLI is
+never sent to another host, and authenticated requests refuse redirects.
+`LLM_BUDGET_T3_URL` sets the default URL, `LLM_BUDGET_T3_BIN` the `t3`
+executable, and `LLM_BUDGET_T3_TOKEN` an existing bearer token to use instead
+of minting one (required for a server on another host). That token wins over
+`--once` and the cache, and is never revoked or stored.
+`LLM_BUDGET_KEYRING_BIN` overrides the keyring tool's path and
+`LLM_BUDGET_KEYRING_BACKEND` (`secret-tool` or `security`) its protocol.
+
+Secrets never go on a command line, where `ps` would show them: `secret-tool
+store` reads the secret from stdin. macOS `security add-generic-password`
+only takes the password as an argument (`-w`), so llm-budget runs `security
+-i` and writes the `add-generic-password ... -X <hex>` command to its stdin
+instead, then reads the entry back to confirm it was stored.
 
 ## Development
 

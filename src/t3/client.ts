@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import type { WebSocket as UndiciWebSocket, WebSocketInit } from "undici-types";
 import * as v from "valibot";
 import { asJsonObject, parseJsonText, type JsonValue } from "../json-value.js";
+import type { CacheLoad, CachedToken, TokenCache, TokenTtl } from "./token-cache.js";
 
 /**
  * Reads the server config of a running T3 Code server the same way its own
@@ -9,10 +10,12 @@ import { asJsonObject, parseJsonText, type JsonValue } from "../json-value.js";
  *
  * 1. `GET /.well-known/t3/environment` (public) proves the server is up and
  *    names the orchestration protocol version `/ws` expects.
- * 2. `t3 auth session issue --scope orchestration:read` mints a bearer token.
- *    It is T3's supported way to give a local headless client access; the
- *    token is only sent to a loopback host, never printed, and revoked when
- *    we are done (also on SIGINT/SIGTERM).
+ * 2. A bearer token: by default a cached `orchestration:read` token from the
+ *    OS keyring, else one freshly minted with `t3 auth session issue` (T3's
+ *    supported way to give a local headless client access) and cached. With
+ *    --once the token lives 2 minutes and is revoked when we are done (also
+ *    on SIGINT/SIGTERM). A minted token is only sent to a loopback host and
+ *    never printed.
  * 3. `GET /api/auth/session` with that token tells a bad token apart from a
  *    broken socket (a refused WebSocket upgrade only surfaces as close 1006).
  * 4. One Effect RPC request, `server.getConfig`, over `/ws`.
@@ -24,7 +27,8 @@ export type T3ErrorCode =
   | "t3_auth_failed"
   | "t3_token_required"
   | "t3_rpc_failed"
-  | "t3_protocol_error";
+  | "t3_protocol_error"
+  | "keyring_unavailable";
 
 export class T3Error extends Error {
   readonly code: T3ErrorCode;
@@ -46,20 +50,33 @@ export const DEFAULT_T3_URL = "http://localhost:3773";
 const PROBE_TIMEOUT_MS = 3_000;
 const CLI_TIMEOUT_MS = 10_000;
 const RPC_TIMEOUT_MS = 8_000;
-const TOKEN_TTL = "2m";
-const TOKEN_SCOPE = "orchestration:read";
-const TOKEN_LABEL = "llm-budget t3";
+const ONCE_TTL = "2m";
+export const TOKEN_SCOPE = "orchestration:read";
+const ONCE_LABEL = "llm-budget t3";
+const CACHED_LABEL = "llm-budget t3 (cached)";
+/** A cached token with less time left than this is replaced, not used. */
+const MIN_REMAINING_MS = 5 * 60_000;
 const REVOKE_ON_SIGNAL_TIMEOUT_MS = 3_000;
 /** Printable ASCII without spaces: safe in an HTTP header, nothing to inject. */
 const HEADER_SAFE_TOKEN = /^[\x21-\x7e]+$/;
+
+/** Where the bearer token comes from, in precedence order. */
+export type T3TokenMode =
+  /** LLM_BUDGET_T3_TOKEN: used as given, never revoked or cached. */
+  | { kind: "external"; token: string }
+  /** --once: a 2-minute session, revoked afterwards; the keyring is not touched. */
+  | { kind: "once" }
+  /** Default: reuse the keyring's token, or mint one for `ttl` and store it. */
+  | { kind: "cached"; cache: TokenCache | { unavailable: string }; ttl: TokenTtl };
 
 export interface T3ClientOptions {
   /** Base URL of the T3 server, e.g. http://localhost:3773. Only its origin is used. */
   url: string;
   /** The `t3` executable used to mint and revoke the session. */
   t3Bin: string;
-  /** Use this bearer token instead of minting one (it is not revoked). */
-  token?: string;
+  mode: T3TokenMode;
+  /** One line for stderr (warnings and notes; never a token). */
+  notify: (line: string) => void;
 }
 
 const EnvironmentSchema = v.object({
@@ -67,8 +84,9 @@ const EnvironmentSchema = v.object({
 });
 
 const IssuedSessionSchema = v.object({
-  sessionId: v.string(),
+  sessionId: v.pipe(v.string(), v.minLength(1)),
   token: v.pipe(v.string(), v.minLength(1)),
+  expiresAt: v.optional(v.pipe(v.string(), v.isoTimestamp())),
 });
 
 const AuthSessionSchema = v.object({ authenticated: v.boolean() });
@@ -121,7 +139,7 @@ async function getJson(url: URL, token: string | null): Promise<JsonValue> {
   return parseJsonText(await response.text());
 }
 
-async function probeProtocolVersion(baseUrl: URL): Promise<number> {
+export async function probeProtocolVersion(baseUrl: URL): Promise<number> {
   let body: JsonValue;
   try {
     body = await getJson(new URL("/.well-known/t3/environment", baseUrl), null);
@@ -159,9 +177,10 @@ function runT3(t3Bin: string, args: string[], timeoutMs = CLI_TIMEOUT_MS): Promi
 interface IssuedSession {
   sessionId: string;
   token: string;
+  expiresAt?: string;
 }
 
-async function issueSession(t3Bin: string): Promise<IssuedSession> {
+async function issueSession(t3Bin: string, ttl: string, label: string): Promise<IssuedSession> {
   let stdout: string;
   try {
     stdout = await runT3(t3Bin, [
@@ -171,9 +190,9 @@ async function issueSession(t3Bin: string): Promise<IssuedSession> {
       "--scope",
       TOKEN_SCOPE,
       "--ttl",
-      TOKEN_TTL,
+      ttl,
       "--label",
-      TOKEN_LABEL,
+      label,
       "--json",
     ]);
   } catch (error) {
@@ -200,11 +219,13 @@ async function issueSession(t3Bin: string): Promise<IssuedSession> {
   return parsed.output;
 }
 
-async function revokeSession(t3Bin: string, sessionId: string, timeoutMs = CLI_TIMEOUT_MS): Promise<void> {
+/** Best effort: a session that cannot be revoked still expires on its own. */
+export async function revokeSession(t3Bin: string, sessionId: string, timeoutMs = CLI_TIMEOUT_MS): Promise<boolean> {
   try {
     await runT3(t3Bin, ["auth", "session", "revoke", sessionId], timeoutMs);
+    return true;
   } catch {
-    // Best effort: the session expires on its own after TOKEN_TTL.
+    return false;
   }
 }
 
@@ -335,35 +356,190 @@ function revokeOnSignal(t3Bin: string, sessionId: string): () => void {
   };
 }
 
+function isAuthRejection(error: Error): boolean {
+  return error instanceof T3Error && error.code === "t3_auth_failed";
+}
+
+/** Check the token, then read the config with it. Errors never quote the token. */
+async function readConfig(baseUrl: URL, wsUrl: URL, token: string): Promise<JsonValue> {
+  try {
+    await assertAuthenticated(baseUrl, token);
+    return await rpcCall(wsUrl, token, "server.getConfig");
+  } catch (error) {
+    throw redacted(error instanceof Error ? error : new Error(String(error)), token);
+  }
+}
+
+type ConfigReader = (token: string) => Promise<JsonValue>;
+
+/** Today's --once flow: a 2-minute session, revoked afterwards and on SIGINT/SIGTERM. */
+async function withOnceSession(t3Bin: string, read: ConfigReader): Promise<JsonValue> {
+  const issued = await issueSession(t3Bin, ONCE_TTL, ONCE_LABEL);
+  return await usingRevokedSession(t3Bin, issued, read);
+}
+
+async function usingRevokedSession(t3Bin: string, issued: IssuedSession, read: ConfigReader): Promise<JsonValue> {
+  const stopSignalRevoke = revokeOnSignal(t3Bin, issued.sessionId);
+  try {
+    return await read(issued.token);
+  } finally {
+    await revokeSession(t3Bin, issued.sessionId);
+    stopSignalRevoke();
+  }
+}
+
+export function storeWarning(ttl: string): string {
+  return `llm-budget: storing a T3 read token (${TOKEN_SCOPE}, expires in ${ttl}) in the OS keyring. Anyone who can read your keyring can read T3 data. Use 'llm-budget t3 --once' to avoid storing it.`;
+}
+
+function fallbackNote(reason: string): string {
+  return `llm-budget: no usable OS keyring (${reason}); using a one-time 2-minute token instead, nothing stored.`;
+}
+
+function usableEntry(load: CacheLoad, now: number): CachedToken | null {
+  if (load.kind !== "hit" || load.entry.scope !== TOKEN_SCOPE) return null;
+  return Date.parse(load.entry.expiresAt) - now > MIN_REMAINING_MS ? load.entry : null;
+}
+
+/**
+ * Default flow: use the keyring's token while it has time left and T3 accepts
+ * it; otherwise retire it, mint a token for `ttl`, store it and use that.
+ * Cached sessions are never revoked here, not even on a signal.
+ */
+async function withCachedSession(
+  options: T3ClientOptions,
+  cache: TokenCache,
+  ttl: TokenTtl,
+  read: ConfigReader,
+): Promise<JsonValue> {
+  const t3Bin = options.t3Bin;
+  const loaded = await cache.load();
+  if (loaded.kind === "unavailable") {
+    options.notify(fallbackNote(loaded.reason));
+    return await withOnceSession(t3Bin, read);
+  }
+  const usable = usableEntry(loaded, Date.now());
+  if (usable) {
+    try {
+      return await read(usable.token);
+    } catch (error) {
+      if (!(error instanceof Error && isAuthRejection(error))) throw error;
+    }
+  }
+  if (loaded.kind === "hit") {
+    // Expired, too close to expiry, or rejected: revoke it while it is still valid, then drop it.
+    if (Date.parse(loaded.entry.expiresAt) > Date.now()) await revokeSession(t3Bin, loaded.entry.sessionId);
+    await cache.remove();
+  }
+  // Check the keyring takes a write before minting a long-lived token for it.
+  const unwritable = await cache.probeWritable();
+  if (unwritable !== null) {
+    options.notify(fallbackNote(unwritable));
+    return await withOnceSession(t3Bin, read);
+  }
+  let issued: IssuedSession;
+  try {
+    issued = await issueSession(t3Bin, ttl.text, CACHED_LABEL);
+  } catch (error) {
+    await cache.remove();
+    throw error;
+  }
+  // Until it is stored, a signal revokes the new session like a --once one.
+  const stopSignalRevoke = revokeOnSignal(t3Bin, issued.sessionId);
+  const entry: CachedToken = {
+    token: issued.token,
+    sessionId: issued.sessionId,
+    expiresAt: issued.expiresAt ?? new Date(Date.now() + ttl.ms).toISOString(),
+    scope: TOKEN_SCOPE,
+  };
+  const saveFailed = await cache.save(entry);
+  stopSignalRevoke();
+  if (saveFailed !== null) {
+    await cache.remove();
+    options.notify(fallbackNote(saveFailed));
+    return await usingRevokedSession(t3Bin, issued, read);
+  }
+  options.notify(storeWarning(ttl.text));
+  try {
+    return await read(issued.token);
+  } catch (error) {
+    if (error instanceof Error && isAuthRejection(error)) {
+      // A fresh token T3 refuses is useless: do not keep it around.
+      await revokeSession(t3Bin, issued.sessionId);
+      await cache.remove();
+    }
+    throw error;
+  }
+}
+
 /**
  * Fetch T3's `server.getConfig` payload, which carries every provider's usage
  * limits. Endpoints resolve from the URL's origin; a path prefix is ignored.
  */
 export async function fetchT3ServerConfig(options: T3ClientOptions): Promise<JsonValue> {
   const baseUrl = new URL(options.url);
-  if (options.token !== undefined && !HEADER_SAFE_TOKEN.test(options.token)) {
+  const mode = options.mode;
+  if (mode.kind === "external" && !HEADER_SAFE_TOKEN.test(mode.token)) {
     throw new T3Error(
       "t3_auth_failed",
       "LLM_BUDGET_T3_TOKEN is not a valid bearer token (expected printable ASCII without spaces or line breaks).",
     );
   }
-  if (options.token === undefined && !isLoopbackHost(baseUrl.hostname)) {
+  if (mode.kind !== "external" && !isLoopbackHost(baseUrl.hostname)) {
     throw new T3Error(
       "t3_token_required",
       `${baseUrl.origin} is not a loopback address, so no session is minted with the local t3 CLI. Set LLM_BUDGET_T3_TOKEN to a token issued by that server.`,
     );
   }
   const protocolVersion = await probeProtocolVersion(baseUrl);
-  const issued = options.token === undefined ? await issueSession(options.t3Bin) : null;
-  const token = options.token ?? issued?.token ?? "";
-  const stopSignalRevoke = issued ? revokeOnSignal(options.t3Bin, issued.sessionId) : () => {};
-  try {
-    await assertAuthenticated(baseUrl, token);
-    return await rpcCall(websocketUrl(baseUrl, protocolVersion), token, "server.getConfig");
-  } catch (error) {
-    throw redacted(error instanceof Error ? error : new Error(String(error)), token);
-  } finally {
-    if (issued) await revokeSession(options.t3Bin, issued.sessionId);
-    stopSignalRevoke();
+  const wsUrl = websocketUrl(baseUrl, protocolVersion);
+  const read: ConfigReader = (token) => readConfig(baseUrl, wsUrl, token);
+  if (mode.kind === "external") return await read(mode.token);
+  if (mode.kind === "once") return await withOnceSession(options.t3Bin, read);
+  if ("unavailable" in mode.cache) {
+    options.notify(fallbackNote(mode.cache.unavailable));
+    return await withOnceSession(options.t3Bin, read);
   }
+  return await withCachedSession(options, mode.cache, mode.ttl, read);
+}
+
+export type RevokeOutcome = "revoked" | "failed" | "skipped" | "not_needed";
+
+export interface ForgetResult {
+  /** An entry for this origin was in the keyring. */
+  found: boolean;
+  revoke: RevokeOutcome;
+  /** Why the revoke was skipped or failed. */
+  revokeNote?: string;
+  /** The keyring entry is gone (or there was none). */
+  deleted: boolean;
+}
+
+/**
+ * `--forget`: revoke the cached session if T3 is up (best effort), then
+ * delete the keyring entry either way.
+ */
+export async function forgetCachedToken(url: string, t3Bin: string, cache: TokenCache): Promise<ForgetResult> {
+  const loaded = await cache.load();
+  if (loaded.kind === "unavailable") {
+    throw new T3Error("keyring_unavailable", `Could not read the OS keyring: ${loaded.reason}.`);
+  }
+  if (loaded.kind === "miss") return { found: false, revoke: "not_needed", deleted: true };
+  let revoke: RevokeOutcome = "not_needed";
+  let revokeNote: string | undefined;
+  if (loaded.kind === "hit" && Date.parse(loaded.entry.expiresAt) > Date.now()) {
+    try {
+      await probeProtocolVersion(new URL(url));
+      revoke = (await revokeSession(t3Bin, loaded.entry.sessionId)) ? "revoked" : "failed";
+      if (revoke === "failed") revokeNote = `\`${t3Bin} auth session revoke\` failed; the session expires at ${loaded.entry.expiresAt}.`;
+    } catch {
+      revoke = "skipped";
+      revokeNote = `T3 is not reachable at ${new URL(url).origin}; the session expires at ${loaded.entry.expiresAt}. Revoke it later with \`t3 auth session revoke ${loaded.entry.sessionId}\`.`;
+    }
+  }
+  const deleted = await cache.remove();
+  if (!deleted) {
+    throw new T3Error("keyring_unavailable", "Could not delete the cached T3 token from the OS keyring.");
+  }
+  return revokeNote === undefined ? { found: true, revoke, deleted } : { found: true, revoke, revokeNote, deleted };
 }

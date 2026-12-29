@@ -117,7 +117,8 @@ async function main(): Promise<void> {
       return;
     case "t3": {
       // Machine-readable: stdout carries exactly one JSON document (or help).
-      const result = await t3Command(rest, process.env);
+      // Notes and warnings go to stderr only, so stdout stays parseable.
+      const result = await t3Command(rest, process.env, (line) => process.stderr.write(`${line}\n`));
       // The result is final and any minted session is revoked. Exit as soon as
       // stdout is flushed: Node's WebSocket close() waits without a time limit
       // for the peer's close reply and would otherwise keep the process alive.

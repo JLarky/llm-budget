@@ -6,8 +6,9 @@ import { join } from "node:path";
 import { asJsonObject, parseJsonText, type JsonValue } from "../json-value.js";
 
 /**
- * Test doubles for `llm-budget t3`: a T3-like HTTP + WebSocket server and a
- * fake `t3` CLI that logs its calls. Only used by command.test.ts.
+ * Test doubles for `llm-budget t3`: a T3-like HTTP + WebSocket server, a
+ * fake `t3` CLI and fake keyring tools (`secret-tool`, `security`) that log
+ * their calls. Only used by the t3 command tests.
  */
 
 /** How the fake `/ws` endpoint treats the `server.getConfig` request. */
@@ -91,13 +92,16 @@ function readClientFrames(buffer: Buffer): ParsedFrames {
 }
 
 export async function startFakeT3Server(options: {
-  token: string;
+  /** The bearer token(s) the server accepts. */
+  token: string | string[];
   mode: FakeWsMode;
   config?: JsonValue;
 }): Promise<FakeT3Server> {
   const sockets = new Set<Socket>();
   let upgrades = 0;
-  const authorized = (header: string | undefined): boolean => header === `Bearer ${options.token}`;
+  const accepted = Array.isArray(options.token) ? options.token : [options.token];
+  const authorized = (header: string | undefined): boolean =>
+    accepted.some((token) => header === `Bearer ${token}`);
 
   const server = createServer((req, res) => {
     res.setHeader("content-type", "application/json");
@@ -143,7 +147,7 @@ export async function startFakeT3Server(options: {
           options.mode === "rpc-error"
             ? {
                 _tag: "Failure",
-                cause: { _tag: "Fail", error: { message: `config unavailable for Bearer ${options.token}` } },
+                cause: { _tag: "Fail", error: { message: `config unavailable for ${req.headers.authorization}` } },
               }
             : { _tag: "Success", value: options.config ?? { providers: [] } };
         const reply = { _tag: "Exit", requestId: request.id, exit };
@@ -178,17 +182,41 @@ export interface FakeT3Cli {
   calls: () => string[][];
 }
 
-/** Writes an executable fake `t3` into `dir` that mints `token` and logs each call. */
-export function writeFakeT3Cli(dir: string, token: string): FakeT3Cli {
+function readCallLog(log: string): string[][] {
+  if (!existsSync(log)) return [];
+  return readFileSync(log, "utf8")
+    .split("\n")
+    .filter((line) => line !== "")
+    .map((line) => {
+      const parsed = parseJsonText(line);
+      return Array.isArray(parsed) ? parsed.map(String) : [];
+    });
+}
+
+/**
+ * Writes an executable fake `t3` into `dir` that logs each call. The n-th
+ * `auth session issue` mints `tokens[n-1]` (the last one repeats) as session
+ * `sess-fake-<n>`, expiring after its --ttl.
+ */
+export function writeFakeT3Cli(dir: string, tokens: string | string[]): FakeT3Cli {
   const bin = join(dir, "t3.cjs");
   const log = join(dir, "t3-calls.log");
+  const counter = join(dir, "t3-issued.count");
+  const list = Array.isArray(tokens) ? tokens : [tokens];
   const script = `#!${process.execPath}
 const fs = require("node:fs");
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
 const command = args.slice(0, 3).join(" ");
+const tokens = ${JSON.stringify(list)};
 if (command === "auth session issue") {
-  process.stdout.write(JSON.stringify({ sessionId: ${JSON.stringify(FAKE_SESSION_ID)}, token: ${JSON.stringify(token)} }));
+  const n = (fs.existsSync(${JSON.stringify(counter)}) ? Number(fs.readFileSync(${JSON.stringify(counter)}, "utf8")) : 0) + 1;
+  fs.writeFileSync(${JSON.stringify(counter)}, String(n));
+  const ttl = /^(\\d+)([smhd])$/.exec(args[args.indexOf("--ttl") + 1] || "");
+  const unit = { s: 1e3, m: 6e4, h: 3.6e6, d: 8.64e7 };
+  const expiresAt = new Date(Date.now() + (ttl ? Number(ttl[1]) * unit[ttl[2]] : 0)).toISOString();
+  const token = tokens[Math.min(n, tokens.length) - 1];
+  process.stdout.write(JSON.stringify({ sessionId: "sess-fake-" + n, token, expiresAt }));
 } else if (command === "auth session revoke") {
   process.stdout.write("Revoked.\\n");
 } else {
@@ -197,17 +225,108 @@ if (command === "auth session issue") {
 `;
   writeFileSync(bin, script);
   chmodSync(bin, 0o755);
+  return { bin, calls: () => readCallLog(log) };
+}
+
+export type FakeKeyringBackend = "secret-tool" | "security";
+
+export interface FakeKeyring {
+  /** Env for the CLI: LLM_BUDGET_KEYRING_BIN and LLM_BUDGET_KEYRING_BACKEND. */
+  env: Record<string, string>;
+  /** Argument lists of every call so far (stdin is never logged). */
+  calls: () => string[][];
+  /** The stored secret for this T3 origin, if any. */
+  get: (origin: string) => string | undefined;
+  /** Store a raw secret for this T3 origin, as if a previous run had. */
+  seed: (origin: string, secret: string) => void;
+  /** File the fake keeps its entries in (only exists after a write). */
+  storePath: string;
+}
+
+/**
+ * Writes an executable fake keyring tool into `dir`, speaking the
+ * `secret-tool` or `security` protocol, keeping entries in a JSON file.
+ * `unavailable` mimics a Secret Service without a login collection: lookups
+ * miss silently, writes fail with a message. The `security` fake refuses a
+ * secret on argv (`-w <value>`) so a leak fails the test.
+ */
+export function writeFakeKeyring(
+  dir: string,
+  backend: FakeKeyringBackend,
+  state: "ok" | "unavailable" = "ok",
+): FakeKeyring {
+  const bin = join(dir, `fake-${backend}.cjs`);
+  const log = join(dir, "keyring-calls.log");
+  const storePath = join(dir, "fake-keyring-store.json");
+  const script = `#!${process.execPath}
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
+const storePath = ${JSON.stringify(storePath)};
+const load = () => (fs.existsSync(storePath) ? JSON.parse(fs.readFileSync(storePath, "utf8")) : {});
+const save = (store) => fs.writeFileSync(storePath, JSON.stringify(store));
+const stdin = () => { try { return fs.readFileSync(0, "utf8"); } catch { return ""; } };
+const unavailable = ${JSON.stringify(state === "unavailable")};
+const flag = (list, name) => list[list.indexOf(name) + 1];
+if (${JSON.stringify(backend)} === "secret-tool") {
+  const command = args[0];
+  const attrs = args.slice(1).filter((arg) => !arg.startsWith("--"));
+  const key = flag(attrs, "service") + "|" + flag(attrs, "account");
+  if (unavailable) {
+    if (command === "store") { stdin(); process.stderr.write("secret-tool: Object does not exist at path \\u201c/org/freedesktop/secrets/collection/login\\u201d\\n"); }
+    process.exit(1);
+  }
+  const store = load();
+  if (command === "lookup") {
+    if (store[key] === undefined) process.exit(1);
+    process.stdout.write(store[key]);
+  } else if (command === "store") {
+    store[key] = stdin();
+    save(store);
+  } else if (command === "clear") {
+    delete store[key];
+    save(store);
+  } else process.exit(2);
+} else {
+  const notFound = () => { process.stderr.write("security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.\\n"); process.exit(44); };
+  if (unavailable) { process.stderr.write("security: SecKeychainCopyDefault: User interaction is not allowed.\\n"); process.exit(51); }
+  const store = load();
+  const command = args[0];
+  if (command === "find-generic-password") {
+    const key = flag(args, "-s") + "|" + flag(args, "-a");
+    if (store[key] === undefined) notFound();
+    process.stdout.write(store[key] + "\\n");
+  } else if (command === "delete-generic-password") {
+    const key = flag(args, "-s") + "|" + flag(args, "-a");
+    if (store[key] === undefined) notFound();
+    delete store[key];
+    save(store);
+  } else if (command === "add-generic-password") {
+    process.stderr.write("fake security: refusing a secret on argv\\n");
+    process.exit(2);
+  } else if (command === "-i") {
+    for (const line of stdin().split("\\n")) {
+      const words = (line.match(/"[^"]*"|\\S+/g) || []).map((w) => w.replace(/^"|"$/g, ""));
+      if (words[0] !== "add-generic-password") continue;
+      store[flag(words, "-s") + "|" + flag(words, "-a")] = Buffer.from(flag(words, "-X"), "hex").toString("utf8");
+    }
+    save(store);
+  } else process.exit(2);
+}
+`;
+  writeFileSync(bin, script);
+  chmodSync(bin, 0o755);
+  const keyOf = (origin: string): string => `llm-budget|t3:${origin}`;
+  const readStore = (): Record<string, string> => {
+    if (!existsSync(storePath)) return {};
+    const parsed = asJsonObject(parseJsonText(readFileSync(storePath, "utf8"))) ?? {};
+    return Object.fromEntries(Object.entries(parsed).map(([key, value]) => [key, String(value)]));
+  };
   return {
-    bin,
-    calls: () => {
-      if (!existsSync(log)) return [];
-      return readFileSync(log, "utf8")
-        .split("\n")
-        .filter((line) => line !== "")
-        .map((line) => {
-          const parsed = parseJsonText(line);
-          return Array.isArray(parsed) ? parsed.map(String) : [];
-        });
-    },
+    env: { LLM_BUDGET_KEYRING_BIN: bin, LLM_BUDGET_KEYRING_BACKEND: backend },
+    calls: () => readCallLog(log),
+    get: (origin) => readStore()[keyOf(origin)],
+    seed: (origin, secret) => writeFileSync(storePath, JSON.stringify({ ...readStore(), [keyOf(origin)]: secret })),
+    storePath,
   };
 }
